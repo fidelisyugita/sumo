@@ -10,3 +10,6 @@ data/
 *.db
 *.wav
 .pytest_cache/
+
+# Temporary session notes (delete the line below if you want to commit them)
+HANDOFF.md
