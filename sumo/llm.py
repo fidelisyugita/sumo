@@ -1,7 +1,11 @@
-"""Claude: summaries, translation, and grounded question answering.
+"""Summaries, translation, and grounded question answering.
 
-This is the only module that talks to the network. Audio and transcripts stay on
-disk; only the text you explicitly summarize, translate or ask about is sent.
+The prompts live here; the model behind them is chosen in `llm_backends` and can
+be a local model (LM Studio, Ollama, llama.cpp) or the Claude API.
+
+Recording, transcription and search never leave the machine either way. With a
+local backend nothing at all does; with Claude, only the text you explicitly ask
+to summarize, translate or answer questions about.
 """
 
 from __future__ import annotations
@@ -10,142 +14,70 @@ import json
 import re
 from typing import Any, Iterable, Sequence
 
-import anthropic
-
 from .config import settings
-
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
-
-_client: anthropic.Anthropic | None = None
-
-
-class LLMUnavailable(RuntimeError):
-    pass
-
-
-def client() -> anthropic.Anthropic:
-    global _client
-    if _client is None:
-        try:
-            _client = anthropic.Anthropic(api_key=settings.api_key) if settings.api_key else anthropic.Anthropic()
-        except Exception as exc:
-            raise LLMUnavailable(
-                "No Anthropic credentials found. Set ANTHROPIC_API_KEY in .env "
-                f"(or run 'ant auth login'). Original error: {exc}"
-            ) from exc
-    return _client
-
-
-NO_CREDENTIALS = (
-    "No Anthropic credentials found, so summaries, translation and Q&A are off. "
-    "Put ANTHROPIC_API_KEY in your .env (copy .env.example), or run 'ant auth login'. "
-    "Recording, transcription and search keep working without it."
+from .llm_backends import (  # noqa: F401  (re-exported for callers)
+    NO_CREDENTIALS,
+    LLMUnavailable,
+    describe_all,
+    get_backend,
 )
 
 
 def available() -> bool:
-    """Whether a credential actually resolves.
-
-    The SDK constructs a client happily with no credentials and only fails at
-    request time, so constructing one proves nothing - check that a key, token or
-    stored profile is really there.
-    """
+    """Whether some backend - local or Claude - can actually answer."""
     try:
-        c = client()
+        return get_backend(refresh=True).ready()
     except Exception:
         return False
-    if getattr(c, "api_key", None) or getattr(c, "auth_token", None):
-        return True
-    if getattr(c, "credentials", None):
-        return True
-    # `ant auth login` stores a profile the SDK picks up on its own.
-    from pathlib import Path
-
-    profiles = Path.home() / ".config" / "anthropic"
-    return profiles.exists() and any(profiles.iterdir())
 
 
-def _text_of(message: Any) -> str:
-    parts = [b.text for b in message.content if getattr(b, "type", None) == "text"]
-    return "".join(parts).strip()
+def backend_name() -> str:
+    try:
+        return get_backend().name
+    except Exception:
+        return "none"
 
 
-def _call(
+def max_input_chars() -> int:
+    """How much text the active backend can take in one request."""
+    try:
+        return get_backend().max_input_chars
+    except Exception:
+        return 12_000
+
+
+def _complete(
     *,
-    system: str | list[dict],
+    system: str,
     messages: list[dict],
     max_tokens: int = 16000,
     json_schema: dict | None = None,
     cache: bool = True,
-) -> Any:
-    """One Claude request, streamed, with server-side refusal fallbacks enabled.
-
-    Streaming keeps long summaries from tripping HTTP timeouts. The beta
-    ``fallbacks`` parameter reroutes a refusal to another model instead of
-    returning nothing; if the installed SDK or model does not support it we fall
-    back to a plain request.
-    """
-    c = client()
-    output_config: dict[str, Any] = {"effort": settings.effort}
-    if json_schema is not None:
-        output_config["format"] = {"type": "json_schema", "schema": json_schema}
-
-    kwargs: dict[str, Any] = {
-        "model": settings.model,
-        "max_tokens": max_tokens,
-        "system": system,
-        "messages": messages,
-        "output_config": output_config,
-    }
-    if cache:
-        kwargs["cache_control"] = {"type": "ephemeral"}
-
-    if not available():
-        raise LLMUnavailable(NO_CREDENTIALS)
-
-    last_exc: Exception | None = None
-    for mode in ("beta", "plain"):
-        try:
-            if mode == "beta":
-                with c.beta.messages.stream(
-                    betas=[FALLBACK_BETA], fallbacks="default", **kwargs
-                ) as stream:
-                    message = stream.get_final_message()
-            else:
-                with c.messages.stream(**kwargs) as stream:
-                    message = stream.get_final_message()
-            break
-        except TypeError as exc:
-            # Only an "unexpected keyword argument" means this SDK predates the
-            # fallbacks parameter. Anything else (auth, for one) is a real error.
-            if mode == "beta" and "unexpected keyword" in str(exc):
-                last_exc = exc
-                continue
-            raise
-        except (anthropic.BadRequestError, anthropic.NotFoundError) as exc:
-            last_exc = exc
-            if mode == "beta":
-                continue  # this model may not support server-side fallbacks
-            raise
-    else:  # pragma: no cover - defensive
-        raise last_exc or RuntimeError("Claude request failed")
-
-    if getattr(message, "stop_reason", None) == "refusal":
-        details = getattr(message, "stop_details", None)
-        reason = getattr(details, "explanation", None) or "the request was declined"
-        raise LLMUnavailable(f"Claude declined this request: {reason}")
-    return message
+) -> str:
+    return get_backend().complete(
+        system=system,
+        messages=messages,
+        max_tokens=max_tokens,
+        json_schema=json_schema,
+        cache=cache,
+    )
 
 
-def _json_response(message: Any) -> dict:
-    text = _text_of(message)
+def _json_response(text: str) -> dict:
+    """Parse a JSON reply, tolerating the wrapping local models like to add."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"```\s*$", "", text).strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", text, re.DOTALL)
         if match:
             return json.loads(match.group(0))
-        raise
+        raise ValueError(
+            f"The model did not return valid JSON. First 200 characters: {text[:200]!r}"
+        )
 
 
 # --------------------------------------------------------------------------- summary
@@ -214,11 +146,11 @@ def summarize(transcript: str, meta: dict | None = None) -> dict:
         if bits:
             header = "Meeting metadata:\n" + "\n".join(bits) + "\n\n"
 
-    pieces = _split_for_context(transcript)
+    pieces = _split_for_context(transcript, limit=max_input_chars())
     if len(pieces) > 1:
         transcript = _condense(pieces)
 
-    message = _call(
+    text = _complete(
         system=SUMMARY_SYSTEM,
         messages=[
             {
@@ -229,10 +161,11 @@ def summarize(transcript: str, meta: dict | None = None) -> dict:
         json_schema=SUMMARY_SCHEMA,
         max_tokens=16000,
     )
-    return _json_response(message)
+    return _json_response(text)
 
 
-def _split_for_context(text: str, limit: int = 400_000) -> list[str]:
+def _split_for_context(text: str, limit: int | None = None) -> list[str]:
+    limit = limit or max_input_chars()
     if len(text) <= limit:
         return [text]
     lines = text.splitlines(keepends=True)
@@ -252,7 +185,7 @@ def _condense(pieces: Sequence[str]) -> str:
     """Very long meetings: summarize each part, then summarize the summaries."""
     partials = []
     for i, piece in enumerate(pieces, 1):
-        message = _call(
+        text = _complete(
             system=(
                 "You compress one slice of a long meeting transcript into dense notes. "
                 "Keep names, numbers, decisions, commitments and open questions verbatim. "
@@ -261,7 +194,7 @@ def _condense(pieces: Sequence[str]) -> str:
             messages=[{"role": "user", "content": f"Part {i} of {len(pieces)}:\n\n{piece}"}],
             max_tokens=16000,
         )
-        partials.append(f"--- Part {i} ---\n{_text_of(message)}")
+        partials.append(f"--- Part {i} ---\n{text}")
     return "\n\n".join(partials)
 
 
@@ -295,7 +228,11 @@ def summary_markdown(data: dict, labels: dict[str, str] | None = None) -> str:
     bullets("key_points")
     bullets("decisions")
 
-    actions = data.get("action_items") or []
+    # Models sometimes emit placeholder entries with no text, especially when
+    # asked for a strict schema; an empty heading is worse than no heading.
+    actions = [
+        i for i in (data.get("action_items") or []) if isinstance(i, dict) and i.get("text", "").strip()
+    ]
     if actions:
         out.append(f"## {lab['action_items']}\n")
         for item in actions:
@@ -335,7 +272,7 @@ TRANSLATE_SYSTEM = """You translate meeting material.
 
 def translate(text: str, target_lang: str, source_lang: str | None = None) -> str:
     """Translate text into target_lang, preserving structure."""
-    chunks = _split_for_translation(text)
+    chunks = _split_for_translation(text, limit=min(12000, max(2000, max_input_chars() // 2)))
     out = []
     for i, chunk in enumerate(chunks, 1):
         context = (
@@ -345,7 +282,7 @@ def translate(text: str, target_lang: str, source_lang: str | None = None) -> st
             else ""
         )
         source = f"Source language: {source_lang}. " if source_lang else ""
-        message = _call(
+        text = _complete(
             system=TRANSLATE_SYSTEM,
             messages=[
                 {
@@ -359,11 +296,12 @@ def translate(text: str, target_lang: str, source_lang: str | None = None) -> st
             max_tokens=32000,
             cache=False,
         )
-        out.append(_text_of(message))
+        out.append(text)
     return "\n\n".join(out) if len(out) > 1 else (out[0] if out else "")
 
 
-def _split_for_translation(text: str, limit: int = 12000) -> list[str]:
+def _split_for_translation(text: str, limit: int | None = None) -> list[str]:
+    limit = limit or min(12000, max(2000, max_input_chars() // 2))
     if len(text) <= limit:
         return [text]
     chunks, buf, size = [], [], 0
@@ -415,5 +353,4 @@ def ask(question: str, excerpts: str, history: Iterable[dict] | None = None) -> 
             "content": f"Excerpts from my meetings:\n\n{excerpts}\n\n---\n\nQuestion: {question}",
         }
     )
-    message = _call(system=ASK_SYSTEM, messages=messages, max_tokens=16000)
-    return _text_of(message)
+    return _complete(system=ASK_SYSTEM, messages=messages, max_tokens=16000)

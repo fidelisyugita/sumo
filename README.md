@@ -8,8 +8,10 @@ Teams, Zoom, Google Meet, Webex, Discord, a browser tab, or a phone on speaker �
 desktop apps included. Nothing needs to be installed into the meeting app, and
 nobody gets a "recording bot has joined" notification.
 
-Audio and transcription stay on your machine. The only thing that leaves is the
-text you explicitly ask Claude to summarize, translate or answer questions about.
+It can run **entirely offline**. Recording, transcription and search are always
+local; summaries, translation and Q&A go to whichever model you point it at —
+a local one via LM Studio/Ollama, or the Claude API. With a local model nothing
+leaves the machine at all.
 
 ```
 ┌─ system audio (them) ─┐
@@ -18,7 +20,8 @@ text you explicitly ask Claude to summarize, translate or answer questions about
                                                                                ↓
                                     keyword (FTS5) + semantic (local ONNX) search
                                                                                ↓
-                                   Claude: summary · translation · cited answers
+              local model (LM Studio/Ollama) or Claude, your choice:
+                        summary · translation · cited answers
                                                                                ↓
                                               web UI  ·  CLI  ·  MCP server
 ```
@@ -28,8 +31,30 @@ text you explicitly ask Claude to summarize, translate or answer questions about
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -e .
-copy .env.example .env      # then put your ANTHROPIC_API_KEY in it
+copy .env.example .env
 ```
+
+Then give it a model for the summarizing and translating. Either works; you need
+only one.
+
+**Local (free, private, offline).** Install [LM Studio](https://lmstudio.ai),
+download a model, and start its server — Developer tab → *Start Server*, or:
+
+```powershell
+& "$env:USERPROFILE\.lmstudio\bin\lms.exe" load <model> --context-length 16384
+& "$env:USERPROFILE\.lmstudio\bin\lms.exe" server start
+```
+
+sumo finds it on `http://127.0.0.1:1234/v1`, uses whatever model is loaded, and
+reads the context window off the server. Ollama works too — set
+`SUMO_LOCAL_BASE_URL=http://localhost:11434/v1`.
+
+**Claude (better, faster, costs money).** Put `ANTHROPIC_API_KEY` in `.env`. The
+API bills prepaid credits and needs a card; it is separate from a Claude.ai
+subscription.
+
+`SUMO_LLM_PROVIDER` picks between them: `auto` (default — local if it is running,
+else Claude), `local`, or `anthropic`.
 
 Check everything is wired up:
 
@@ -119,10 +144,17 @@ multilingual ONNX embedding model, also local) are combined with reciprocal rank
 fusion. Semantic search is what lets "when are we shipping?" find "let's move
 the launch from Friday to Tuesday".
 
-**Answers.** Retrieved passages are handed to Claude with their timestamps, and
+**Answers.** Retrieved passages are handed to the model with their timestamps, and
 every claim is cited as `[M12 @ 00:14:22]`. In the web UI those citations are
-clickable and jump to the exact line in the transcript. Claude is instructed to
-answer only from the passages and to say so when they do not contain the answer.
+clickable and jump to the exact line in the transcript. The model is instructed
+to answer only from the passages and to say so when they do not contain the
+answer.
+
+**Fitting a small window.** Claude can take a whole day of transcripts at once;
+a local model usually has 8–32k tokens. Each backend reports how much text it can
+accept, and long meetings are summarized part by part and then merged, rather
+than being silently truncated — which on a local model shows up as a summary
+that quietly ignores the first half of the meeting.
 
 **Translation.** Summaries and transcripts translate into any language on
 demand, preserving structure and timestamps, and are cached so asking again is
@@ -134,7 +166,11 @@ Everything lives in `.env` (see `.env.example`). The ones that matter:
 
 | Setting | Default | Notes |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | — | Needed for summaries, translation and Q&A only |
+| `SUMO_LLM_PROVIDER` | `auto` | `auto`, `local`, or `anthropic` |
+| `SUMO_LOCAL_BASE_URL` | `http://127.0.0.1:1234/v1` | LM Studio; Ollama is `:11434/v1` |
+| `SUMO_LOCAL_MODEL` | whatever is loaded | |
+| `SUMO_LOCAL_CONTEXT_CAP` | `32768` | Ceiling on the window sumo will fill |
+| `ANTHROPIC_API_KEY` | — | Only needed for the `anthropic` provider |
 | `SUMO_MODEL` | `claude-opus-5` | |
 | `SUMO_WHISPER_MODEL` | `small` | `base` is faster, `medium`/`large-v3` more accurate |
 | `SUMO_WHISPER_DEVICE` | `auto` | Uses CUDA when available, else CPU |
@@ -176,6 +212,32 @@ packages trip over this: `mcp` 2.x, which is why this project pins `mcp<2`, and
 `fastembed`, which is why sumo ships its own ONNX embedder. If semantic search
 is ever unavailable, search silently falls back to keyword-only and everything
 else keeps working — `python -m sumo doctor` will tell you.
+
+## Choosing a local model
+
+Summarizing is a long-input, short-output job, which is the kind local models are
+good at. Translation they handle well too. What suffers most at small sizes is
+Q&A over many meetings, where the answer depends on holding several excerpts in
+mind at once.
+
+Rough guide, assuming 4-bit quants:
+
+| RAM | Model size | Expect |
+|---|---|---|
+| 8–16 GB | 3–4B | Fast, fine for summaries, weaker at translation nuance |
+| 16–32 GB | 7–14B | The sweet spot — good summaries and translation |
+| 32 GB+ | 24–32B | Noticeably better reasoning over multiple meetings |
+
+**Speed matters more than quality here.** A one-hour meeting is roughly 9,000
+words, and sumo may make several passes over it. On GPU that is minutes; on CPU
+it can be the better part of an hour. Check what you are getting:
+
+```powershell
+python -m sumo doctor
+```
+
+If the model is running on CPU when you have a usable GPU, that is a runtime
+problem in LM Studio, not in sumo — look at its hardware settings first.
 
 ## Privacy
 

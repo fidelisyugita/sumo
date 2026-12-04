@@ -39,15 +39,19 @@ def embed_texts(texts: Sequence[str], kind: str = "passage") -> np.ndarray | Non
 def index_meeting(meeting_id: int, batch: int = 128) -> int:
     """Embed any segments of this meeting that are not indexed yet."""
     conn = db.connect()
+    if get_embedder() is None:
+        return 0
+    model_name = embed.embedder_name()
+    # Re-embed anything indexed by a different model: two models can share a
+    # dimension while having completely unrelated vector spaces, so a stale row
+    # is not merely useless, it is misleading.
     rows = conn.execute(
         "SELECT s.id, s.text FROM segments s "
         "LEFT JOIN embeddings e ON e.segment_id = s.id "
-        "WHERE s.meeting_id = ? AND e.segment_id IS NULL ORDER BY s.id",
-        (meeting_id,),
+        "WHERE s.meeting_id = ? AND (e.segment_id IS NULL OR e.model != ?) ORDER BY s.id",
+        (meeting_id, model_name),
     ).fetchall()
     if not rows:
-        return 0
-    if get_embedder() is None:
         return 0
 
     done = 0
@@ -137,10 +141,15 @@ def _vector_hits(query: str, meeting_id: int | None, limit: int) -> list[tuple[i
     if qvec is None:
         return []
     conn = db.connect()
-    sql = "SELECT e.segment_id sid, e.vec vec FROM embeddings e JOIN segments s ON s.id = e.segment_id"
-    args: list[Any] = []
+    # Restrict to the current model: vectors from another model are not
+    # comparable even when the dimension happens to match.
+    sql = (
+        "SELECT e.segment_id sid, e.vec vec FROM embeddings e "
+        "JOIN segments s ON s.id = e.segment_id WHERE e.model = ?"
+    )
+    args: list[Any] = [embed.embedder_name()]
     if meeting_id is not None:
-        sql += " WHERE s.meeting_id = ?"
+        sql += " AND s.meeting_id = ?"
         args.append(meeting_id)
     rows = conn.execute(sql, args).fetchall()
     if not rows:
@@ -150,7 +159,7 @@ def _vector_hits(query: str, meeting_id: int | None, limit: int) -> list[tuple[i
     for r in rows:
         buf = np.frombuffer(r["vec"], dtype=np.float32)
         if buf.size != dim:
-            continue  # indexed with a different model; skip rather than crash
+            continue  # defensive: a model that changed dimension under the same name
         ids.append(int(r["sid"]))
         mats.append(buf)
     if not mats:

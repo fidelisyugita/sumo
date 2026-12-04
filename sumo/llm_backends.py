@@ -1,0 +1,434 @@
+"""Pluggable LLM backends.
+
+Two of them, same interface:
+
+* ``LocalBackend``     - any OpenAI-compatible server: LM Studio, Ollama,
+  llama.cpp's server, vLLM. Nothing leaves the machine.
+* ``AnthropicBackend`` - the Claude API, for when quality matters more than
+  privacy or you have no local model loaded.
+
+The important difference is context size. Claude has room for a whole day of
+transcripts; an 8B model running locally usually has 8-32k tokens. Each backend
+reports ``max_input_chars`` so the caller can split work to fit instead of
+silently overflowing the window - which, on a local model, shows up as a summary
+that quietly ignores the first half of the meeting.
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from typing import Any, Protocol
+
+from .config import settings
+
+
+class LLMUnavailable(RuntimeError):
+    """No usable model: no credentials, or no local server listening."""
+
+
+class Backend(Protocol):
+    name: str
+    max_input_chars: int
+
+    def complete(
+        self,
+        *,
+        system: str,
+        messages: list[dict],
+        max_tokens: int = 8000,
+        json_schema: dict | None = None,
+        cache: bool = True,
+    ) -> str: ...
+
+    def ready(self) -> bool: ...
+
+    def describe(self) -> dict[str, Any]: ...
+
+
+# --------------------------------------------------------------------------- local
+
+
+class LocalBackend:
+    """Talks to an OpenAI-compatible chat endpoint over loopback.
+
+    Uses urllib rather than an HTTP library so that running fully offline adds no
+    dependency at all.
+    """
+
+    def __init__(
+        self,
+        base_url: str = "",
+        model: str = "",
+        context_tokens: int = 0,
+        timeout: float = 0,
+    ) -> None:
+        self.base_url = (base_url or settings.local_base_url).rstrip("/")
+        self.configured_model = model or settings.local_model
+        self._model: str | None = self.configured_model or None
+        self.context_tokens = context_tokens or settings.local_context or 8192
+        self.timeout = timeout or settings.local_timeout
+        self._probe_error = ""
+
+    @property
+    def name(self) -> str:
+        return f"local:{self._model or self.configured_model or 'auto'}"
+
+    @property
+    def max_input_chars(self) -> int:
+        """Leave a third of the window for the reply, then convert to characters.
+
+        ~3 characters per token is deliberately pessimistic; non-English text
+        tokenizes worse than English and overflowing is worse than splitting.
+        """
+        usable = max(1024, int(self.context_tokens * 0.6))
+        return usable * 3
+
+    # -- discovery
+
+    def _get(self, path: str, timeout: float = 5.0) -> Any:
+        req = urllib.request.Request(f"{self.base_url}{path}", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode() or "{}")
+
+    def list_models(self) -> list[dict]:
+        """Prefer LM Studio's richer endpoint; fall back to the OpenAI one.
+
+        `/v1/models` returns only ids. LM Studio also serves `/api/v0/models`,
+        which reports the loaded context window and whether a model is actually
+        in memory - worth having, and harmless when the server is something else.
+        """
+        for path, root in (("/../api/v0/models", "v0"), ("/models", "v1")):
+            try:
+                url = (
+                    self.base_url.rsplit("/v1", 1)[0] + "/api/v0/models"
+                    if root == "v0"
+                    else self.base_url + "/models"
+                )
+                req = urllib.request.Request(url, method="GET")
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    data = json.loads(resp.read().decode() or "{}")
+                entries = data.get("data") if isinstance(data, dict) else None
+                if isinstance(entries, list) and entries:
+                    return entries
+            except Exception as exc:
+                self._probe_error = f"{type(exc).__name__}: {exc}"
+        return []
+
+    @staticmethod
+    def _is_chat_model(entry: dict) -> bool:
+        kind = str(entry.get("type", "")).lower()
+        if kind in {"embeddings", "embedding"}:
+            return False
+        if kind and kind not in {"llm", "vlm"}:
+            return False
+        return "embed" not in str(entry.get("id", "")).lower()
+
+    def resolve_model(self) -> str | None:
+        """Use the configured model, else whatever the server has loaded."""
+        if self._model:
+            return self._model
+        entries = self.list_models()
+        # A model already in memory beats one that would have to be loaded.
+        ordered = sorted(
+            (e for e in entries if self._is_chat_model(e)),
+            key=lambda e: 0 if str(e.get("state", "")).lower() == "loaded" else 1,
+        )
+        for entry in ordered:
+            model_id = entry.get("id")
+            if not model_id:
+                continue
+            self._model = model_id
+            if not settings.local_context:  # 0 means "ask the server"
+                for key in ("loaded_context_length", "max_context_length", "context_length"):
+                    value = entry.get(key)
+                    if isinstance(value, int) and value > 0:
+                        # Servers happily report windows far larger than the
+                        # machine can process quickly - prompt time grows with
+                        # context, and the KV cache has to fit in RAM.
+                        self.context_tokens = min(value, settings.local_context_cap)
+                        break
+            return self._model
+        return None
+
+    def ready(self) -> bool:
+        return self.resolve_model() is not None
+
+    def describe(self) -> dict[str, Any]:
+        model = self.resolve_model()
+        return {
+            "provider": "local",
+            "base_url": self.base_url,
+            "model": model,
+            "context_tokens": self.context_tokens,
+            "ready": model is not None,
+            "error": "" if model else (self._probe_error or "no model loaded"),
+        }
+
+    # -- completion
+
+    def complete(
+        self,
+        *,
+        system: str,
+        messages: list[dict],
+        max_tokens: int = 8000,
+        json_schema: dict | None = None,
+        cache: bool = True,
+    ) -> str:
+        model = self.resolve_model()
+        if model is None:
+            raise LLMUnavailable(
+                f"No local model is answering at {self.base_url}. "
+                "In LM Studio: Developer tab -> Start Server, and load a model. "
+                "Then re-run. (Ollama: 'ollama serve' and set SUMO_LOCAL_BASE_URL"
+                "=http://localhost:11434/v1)"
+            )
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "system", "content": system}, *messages],
+            "max_tokens": min(max_tokens, max(512, int(self.context_tokens * 0.35))),
+            "temperature": 0.2,
+            "stream": False,
+        }
+        if json_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "result", "strict": True, "schema": json_schema},
+            }
+
+        try:
+            return self._post_chat(payload)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode(errors="replace")[:400]
+            # Plenty of local servers reject response_format, or the loaded model
+            # has no grammar support. Ask for JSON in words instead.
+            if json_schema is not None:
+                payload.pop("response_format", None)
+                payload["messages"] = _nudge_json(payload["messages"], json_schema)
+                return self._post_chat(payload)
+            raise LLMUnavailable(f"Local model returned HTTP {exc.code}: {body}") from exc
+        except urllib.error.URLError as exc:
+            raise LLMUnavailable(
+                f"Could not reach the local model at {self.base_url} ({exc.reason}). "
+                "Is the LM Studio server running?"
+            ) from exc
+
+    def _post_chat(self, payload: dict) -> str:
+        req = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                # LM Studio ignores this; vLLM and others may require it.
+                "Authorization": f"Bearer {settings.local_api_key or 'local'}",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            data = json.loads(resp.read().decode())
+        choices = data.get("choices") or []
+        if not choices:
+            raise LLMUnavailable(f"Local model returned no choices: {str(data)[:200]}")
+        message = choices[0].get("message") or {}
+        text = message.get("content") or ""
+        if not text and message.get("reasoning_content"):
+            # Some reasoning models put everything in reasoning_content when they
+            # run out of room before writing an answer.
+            raise LLMUnavailable(
+                "The local model spent its whole budget on reasoning and produced no "
+                "answer. Try a larger max context, or a non-reasoning model."
+            )
+        return text.strip()
+
+
+def _nudge_json(messages: list[dict], schema: dict) -> list[dict]:
+    """Fallback for servers without structured-output support."""
+    out = list(messages)
+    out[-1] = {
+        **out[-1],
+        "content": (
+            f"{out[-1]['content']}\n\n"
+            "Reply with a single JSON object and nothing else - no prose, no code "
+            "fences. It must match this JSON schema exactly:\n"
+            f"{json.dumps(schema, ensure_ascii=False)}"
+        ),
+    }
+    return out
+
+
+# --------------------------------------------------------------------------- anthropic
+
+
+class AnthropicBackend:
+    """The Claude API."""
+
+    FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+    def __init__(self, model: str = "") -> None:
+        self.model = model or settings.model
+        self._client = None
+
+    @property
+    def name(self) -> str:
+        return f"anthropic:{self.model}"
+
+    @property
+    def max_input_chars(self) -> int:
+        return 400_000  # a fraction of the 1M-token window; plenty for any meeting
+
+    def client(self):
+        if self._client is None:
+            import anthropic
+
+            self._client = (
+                anthropic.Anthropic(api_key=settings.api_key)
+                if settings.api_key
+                else anthropic.Anthropic()
+            )
+        return self._client
+
+    def ready(self) -> bool:
+        """Credentials must actually resolve.
+
+        The SDK builds a client happily with none and only fails at request time,
+        so constructing one proves nothing.
+        """
+        try:
+            c = self.client()
+        except Exception:
+            return False
+        if getattr(c, "api_key", None) or getattr(c, "auth_token", None):
+            return True
+        if getattr(c, "credentials", None):
+            return True
+        from pathlib import Path
+
+        profiles = Path.home() / ".config" / "anthropic"
+        return profiles.exists() and any(profiles.iterdir())
+
+    def describe(self) -> dict[str, Any]:
+        ok = self.ready()
+        return {
+            "provider": "anthropic",
+            "model": self.model,
+            "ready": ok,
+            "error": "" if ok else "no API key or stored profile",
+        }
+
+    def complete(
+        self,
+        *,
+        system: str,
+        messages: list[dict],
+        max_tokens: int = 16000,
+        json_schema: dict | None = None,
+        cache: bool = True,
+    ) -> str:
+        import anthropic
+
+        if not self.ready():
+            raise LLMUnavailable(NO_CREDENTIALS)
+
+        c = self.client()
+        output_config: dict[str, Any] = {"effort": settings.effort}
+        if json_schema is not None:
+            output_config["format"] = {"type": "json_schema", "schema": json_schema}
+
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "system": system,
+            "messages": messages,
+            "output_config": output_config,
+        }
+        if cache:
+            kwargs["cache_control"] = {"type": "ephemeral"}
+
+        last_exc: Exception | None = None
+        message = None
+        for mode in ("beta", "plain"):
+            try:
+                if mode == "beta":
+                    with c.beta.messages.stream(
+                        betas=[self.FALLBACK_BETA], fallbacks="default", **kwargs
+                    ) as stream:
+                        message = stream.get_final_message()
+                else:
+                    with c.messages.stream(**kwargs) as stream:
+                        message = stream.get_final_message()
+                break
+            except TypeError as exc:
+                # Only "unexpected keyword argument" means this SDK predates the
+                # fallbacks parameter. Anything else is a real error.
+                if mode == "beta" and "unexpected keyword" in str(exc):
+                    last_exc = exc
+                    continue
+                raise
+            except (anthropic.BadRequestError, anthropic.NotFoundError) as exc:
+                last_exc = exc
+                if mode == "beta":
+                    continue
+                raise
+        if message is None:  # pragma: no cover - defensive
+            raise last_exc or RuntimeError("Claude request failed")
+
+        if getattr(message, "stop_reason", None) == "refusal":
+            details = getattr(message, "stop_details", None)
+            reason = getattr(details, "explanation", None) or "the request was declined"
+            raise LLMUnavailable(f"Claude declined this request: {reason}")
+
+        return "".join(
+            b.text for b in message.content if getattr(b, "type", None) == "text"
+        ).strip()
+
+
+NO_CREDENTIALS = (
+    "No Anthropic credentials found. Either set ANTHROPIC_API_KEY in .env, or "
+    "switch to a local model: set SUMO_LLM_PROVIDER=local and start the LM Studio "
+    "server (Developer tab -> Start Server)."
+)
+
+
+# --------------------------------------------------------------------------- selection
+
+_backend: Backend | None = None
+
+
+def get_backend(refresh: bool = False) -> Backend:
+    """Pick a backend according to SUMO_LLM_PROVIDER.
+
+    'auto' prefers a local server when one is actually answering, so the common
+    case - LM Studio running, no API key - needs no configuration at all.
+    """
+    global _backend
+    if _backend is not None and not refresh:
+        return _backend
+
+    provider = (settings.llm_provider or "auto").lower()
+    if provider == "local":
+        _backend = LocalBackend()
+    elif provider == "anthropic":
+        _backend = AnthropicBackend()
+    else:
+        local = LocalBackend()
+        if local.ready():
+            _backend = local
+        else:
+            remote = AnthropicBackend()
+            _backend = remote if remote.ready() else local
+    return _backend
+
+
+def describe_all() -> dict[str, Any]:
+    local = LocalBackend().describe()
+    remote = AnthropicBackend().describe()
+    active = get_backend(refresh=True)
+    return {
+        "active": active.name,
+        "provider_setting": settings.llm_provider or "auto",
+        "local": local,
+        "anthropic": remote,
+    }

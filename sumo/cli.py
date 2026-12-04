@@ -259,7 +259,22 @@ def cmd_doctor(args) -> None:
     print(f"home            {settings.home}")
     print(f"database        {settings.db_path} ({'exists' if settings.db_path.exists() else 'will be created'})")
     print(f"whisper         {settings.whisper_model} (device={settings.whisper_device})")
-    print(f"claude          {settings.model} — {'configured' if llm.available() else 'NO API KEY'}")
+
+    backends = llm.describe_all()
+    local, remote = backends["local"], backends["anthropic"]
+    print(f"llm provider    {backends['provider_setting']} -> active: {backends['active']}")
+    if local["ready"]:
+        print(f"  local         {local['model']}  ({local['context_tokens']} token window)")
+        print(f"                at {local['base_url']}")
+    else:
+        print(f"  local         not available — {local['error']}")
+        print(f"                expected an OpenAI-compatible server at {local['base_url']}")
+    print(
+        f"  anthropic     {remote['model']} — "
+        + ("configured" if remote["ready"] else f"unavailable ({remote['error']})")
+    )
+    if not llm.available():
+        print("  ! summaries, translation and Q&A are off until one of these works")
 
     try:
         devices = audio.list_devices()

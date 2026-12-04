@@ -550,8 +550,18 @@ async function refreshStatus() {
   renderRecorder();
   const tag = $('#engineTag');
   if (state.status) {
-    tag.textContent = state.status.claude.available ? 'ready' : 'no api key';
-    tag.title = `Whisper ${state.status.whisper.model} · ${state.status.claude.model}`;
+    const llm = state.status.llm || {};
+    const active = String(llm.active || '');
+    if (active.startsWith('local:') && llm.local?.ready) {
+      tag.textContent = 'local';
+      tag.title = `Whisper ${state.status.whisper.model} · ${llm.local.model} (${llm.local.context_tokens} tokens) — nothing leaves this machine`;
+    } else if (active.startsWith('anthropic:') && llm.anthropic?.ready) {
+      tag.textContent = 'claude';
+      tag.title = `Whisper ${state.status.whisper.model} · ${llm.anthropic.model}`;
+    } else {
+      tag.textContent = 'no model';
+      tag.title = `No LLM available. Local: ${llm.local?.error || '—'}. Claude: ${llm.anthropic?.error || '—'}`;
+    }
   }
 }
 

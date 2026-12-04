@@ -52,10 +52,25 @@ def _int(name: str, default: int) -> int:
 class Settings:
     home: Path = field(default_factory=_default_home)
 
+    # Which brain does the summarizing, translating and answering.
+    # auto = use a local server when one is answering, else Claude.
+    llm_provider: str = (os.environ.get("SUMO_LLM_PROVIDER") or "auto").lower()
+
     # Claude
     model: str = os.environ.get("SUMO_MODEL") or "claude-opus-5"
     effort: str = os.environ.get("SUMO_EFFORT") or "high"
     api_key: str | None = os.environ.get("ANTHROPIC_API_KEY") or None
+
+    # Local, OpenAI-compatible server (LM Studio, Ollama, llama.cpp, vLLM)
+    local_base_url: str = os.environ.get("SUMO_LOCAL_BASE_URL") or "http://127.0.0.1:1234/v1"
+    local_model: str = os.environ.get("SUMO_LOCAL_MODEL") or ""  # blank = whatever is loaded
+    local_api_key: str = os.environ.get("SUMO_LOCAL_API_KEY") or "local"
+    # 0 = ask the server what window the model has loaded.
+    local_context: int = _int("SUMO_LOCAL_CONTEXT", 0)
+    # Servers report windows the hardware cannot process at a usable speed;
+    # prompt time grows with context and the KV cache must fit in RAM.
+    local_context_cap: int = _int("SUMO_LOCAL_CONTEXT_CAP", 32768)
+    local_timeout: float = _float("SUMO_LOCAL_TIMEOUT", 600.0)
 
     # Whisper
     whisper_model: str = os.environ.get("SUMO_WHISPER_MODEL") or "small"

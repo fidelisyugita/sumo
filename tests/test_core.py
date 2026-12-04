@@ -95,6 +95,22 @@ def test_search_empty_query_is_safe(meeting):
     assert search.search("!!!", meeting_id=meeting) == []
 
 
+def test_vectors_from_another_model_are_ignored(meeting):
+    # Two embedding models can share a dimension while having unrelated vector
+    # spaces, so stale rows must be excluded by model name, not just by size.
+    import numpy as np
+
+    seg = db.get_segments(meeting)[0]
+    bogus = np.ones(384, dtype=np.float32)
+    with db.tx() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO embeddings (segment_id, model, dim, vec) VALUES (?,?,?,?)",
+            (int(seg["id"]), "some-other-model", 384, bogus.tobytes()),
+        )
+    hits = search._vector_hits("anything at all", meeting, 10)
+    assert all(h[0] != int(seg["id"]) for h in hits)
+
+
 def test_excerpts_carry_citation_tags(meeting):
     hits = search.search("billing migration", meeting_id=meeting, limit=2)
     text = search.excerpts_for(hits)
@@ -221,6 +237,17 @@ def test_summary_markdown_rendering():
     assert "_(Me — Monday)_" in out
     assert "Open questions" not in out      # empty sections are omitted
     assert "launch, billing" in out
+
+
+def test_empty_action_items_do_not_render_a_heading():
+    # Local models often emit placeholder entries to satisfy a strict schema.
+    out = llm.summary_markdown({
+        "title": "T", "tldr": "x", "key_points": [], "decisions": [],
+        "action_items": [{"text": "  ", "owner": "", "due": ""}, {}],
+        "open_questions": [], "topics": [],
+    })
+    assert "Action items" not in out
+    assert "- [ ]" not in out
 
 
 def test_translation_chunking_splits_on_paragraphs():

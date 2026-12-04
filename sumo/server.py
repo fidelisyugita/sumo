@@ -165,7 +165,8 @@ def status() -> dict[str, Any]:
         "recording": pipeline.recorder.status(),
         "detected": detected,
         "auto_record": settings.auto_record,
-        "claude": {"available": llm.available(), "model": settings.model},
+        "llm": llm.describe_all(),
+        "claude": {"available": llm.available(), "model": llm.backend_name()},
         "whisper": {"model": settings.whisper_model, "device": settings.whisper_device},
         "home": str(settings.home),
     }
