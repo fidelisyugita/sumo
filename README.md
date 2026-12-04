@@ -46,8 +46,15 @@ download a model, and start its server — Developer tab → *Start Server*, or:
 ```
 
 sumo finds it on `http://127.0.0.1:1234/v1`, uses whatever model is loaded, and
-reads the context window off the server. Ollama works too — set
-`SUMO_LOCAL_BASE_URL=http://localhost:11434/v1`.
+reads the context window off the server. Any OpenAI-compatible server works —
+point `SUMO_LOCAL_BASE_URL` at it:
+
+| Server | URL |
+|---|---|
+| LM Studio | `http://127.0.0.1:1234/v1` |
+| Ollama | `http://127.0.0.1:11434/v1` |
+| llama.cpp `llama-server` | `http://127.0.0.1:8080/v1` |
+| AMD Lemonade (Ryzen AI NPU) | `http://127.0.0.1:8000/api/v1` |
 
 **Claude (better, faster, costs money).** Put `ANTHROPIC_API_KEY` in `.env`. The
 API bills prepaid credits and needs a card; it is separate from a Claude.ai
@@ -230,7 +237,18 @@ Rough guide, assuming 4-bit quants:
 
 **Speed matters more than quality here.** A one-hour meeting is roughly 9,000
 words, and sumo may make several passes over it. On GPU that is minutes; on CPU
-it can be the better part of an hour. Check what you are getting:
+it can be the better part of an hour.
+
+**On NPUs.** llama.cpp — and so LM Studio and Ollama — has no NPU backend, so a
+Ryzen AI / Core Ultra NPU sits idle no matter what you load there. Reaching it
+needs a different runtime: AMD's Lemonade serves an OpenAI-compatible API backed
+by ONNX Runtime GenAI, so sumo talks to it with no code change, just a different
+`SUMO_LOCAL_BASE_URL`. The catch is that only models pre-converted to that
+runtime's format will run, which is a much shorter list than GGUF. Whisper is
+unaffected either way: CTranslate2 targets CPU and CUDA only, so transcription
+stays on the CPU regardless of what accelerator you have.
+
+Check what you are actually getting:
 
 ```powershell
 python -m sumo doctor

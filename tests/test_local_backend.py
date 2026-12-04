@@ -29,7 +29,14 @@ class Stub(BaseHTTPRequestHandler):
     def log_message(self, *args):  # silence the test output
         pass
 
+    # When true, behave like a plain OpenAI-compatible server (Ollama, vLLM,
+    # AMD's Lemonade) that has no LM Studio-specific /api/v0 endpoint.
+    plain_openai = False
+
     def do_GET(self):
+        if Stub.plain_openai and "/api/v0/" in self.path:
+            self.send_error(404)
+            return
         if self.path.endswith("/models"):
             self._json({"data": Stub.models})
         else:
@@ -70,6 +77,7 @@ def reset():
     Stub.reject_response_format = False
     Stub.last_payload = None
     Stub.reply = "hello from the local model"
+    Stub.plain_openai = False
     Stub.models = [{"id": "text-embedding-nomic", "object": "model"},
                    {"id": "qwen3-8b", "object": "model", "loaded_context_length": 16384}]
 
@@ -157,3 +165,24 @@ def test_json_parsing_tolerates_code_fences():
     assert _json_response('Sure!\n{"a": 2}\nHope that helps') == {"a": 2}
     with pytest.raises(ValueError):
         _json_response("no json here at all")
+
+
+def test_works_against_a_plain_openai_server(server):
+    """Ollama, vLLM and AMD's Lemonade have no /api/v0 endpoint."""
+    Stub.plain_openai = True
+    Stub.models = [{"id": "llama-3.1-8b-hybrid", "object": "model"}]
+    backend = LocalBackend(base_url=server)
+    assert backend.resolve_model() == "llama-3.1-8b-hybrid"
+    assert backend.complete(system="s", messages=[{"role": "user", "content": "u"}])
+    # No context reported, so the configured default stands rather than crashing.
+    assert backend.context_tokens == 8192
+
+
+def test_nested_base_path_is_handled(server):
+    """Some servers mount the OpenAI API under a prefix, e.g. /api/v1."""
+    Stub.plain_openai = True
+    Stub.models = [{"id": "m", "object": "model"}]
+    backend = LocalBackend(base_url=server.replace("/v1", "/api/v1"))
+    # The stub answers any path ending in /models, so resolution must still work
+    # without the LM Studio endpoint and without a doubled prefix.
+    assert backend.resolve_model() == "m"
