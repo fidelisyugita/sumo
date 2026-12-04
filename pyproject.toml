@@ -1,0 +1,41 @@
+[project]
+name = "sumo"
+version = "0.1.0"
+description = "Local-first meeting recorder: captures any meeting on your machine, transcribes it privately, summarizes it, translates it, and answers questions about it."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "anthropic>=0.49",
+    "faster-whisper>=1.0.3",
+    "soundcard>=0.4.3",
+    "numpy>=1.26",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-dotenv>=1.0",
+    # Imported directly by sumo.embed for local semantic search.
+    "onnxruntime>=1.17",
+    "tokenizers>=0.15",
+    "huggingface-hub>=0.23",
+    # mcp 2.x imports cryptography's unsigned native extension at import time,
+    # which Windows Smart App Control blocks. 1.x only needs it for OAuth.
+    "mcp>=1.2,<2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+# Optional: a faster path for embeddings. Needs mmh3, which Windows Smart App
+# Control blocks; sumo falls back to its own ONNX embedder, so this is optional.
+fastembed = ["fastembed>=0.4"]
+
+[project.scripts]
+sumo = "sumo.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["sumo", "sumo.stt"]
+
+[tool.setuptools.package-data]
+sumo = ["../web/*"]

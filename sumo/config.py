@@ -1,0 +1,100 @@
+"""Configuration: everything is env-driven with sane defaults.
+
+Reads .env from the current directory and from SUMO_HOME so the daemon, the CLI
+and the MCP server all see the same settings no matter where they are started.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+
+def _default_home() -> Path:
+    env = os.environ.get("SUMO_HOME")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".sumo"
+
+
+# Load .env from cwd first (project-local wins), then from SUMO_HOME.
+load_dotenv()
+load_dotenv(_default_home() / ".env", override=False)
+
+
+def _bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    try:
+        return float(raw) if raw not in (None, "") else default
+    except ValueError:
+        return default
+
+
+def _int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    try:
+        return int(raw) if raw not in (None, "") else default
+    except ValueError:
+        return default
+
+
+@dataclass
+class Settings:
+    home: Path = field(default_factory=_default_home)
+
+    # Claude
+    model: str = os.environ.get("SUMO_MODEL") or "claude-opus-5"
+    effort: str = os.environ.get("SUMO_EFFORT") or "high"
+    api_key: str | None = os.environ.get("ANTHROPIC_API_KEY") or None
+
+    # Whisper
+    whisper_model: str = os.environ.get("SUMO_WHISPER_MODEL") or "small"
+    whisper_device: str = os.environ.get("SUMO_WHISPER_DEVICE") or "auto"
+    whisper_compute: str = os.environ.get("SUMO_WHISPER_COMPUTE") or "auto"
+    language: str | None = (os.environ.get("SUMO_LANGUAGE") or "").strip() or None
+
+    # Capture
+    sample_rate: int = 16000
+    them_label: str = os.environ.get("SUMO_THEM_LABEL") or "Participants"
+    me_label: str = os.environ.get("SUMO_ME_LABEL") or "Me"
+    min_chunk_s: float = _float("SUMO_MIN_CHUNK_S", 12.0)
+    max_chunk_s: float = _float("SUMO_MAX_CHUNK_S", 40.0)
+    silence_rms: float = _float("SUMO_SILENCE_RMS", 0.004)
+    keep_audio: bool = _bool("SUMO_KEEP_AUDIO", True)
+    auto_record: bool = _bool("SUMO_AUTO_RECORD", False)
+
+    # Server
+    host: str = os.environ.get("SUMO_HOST") or "127.0.0.1"
+    port: int = _int("SUMO_PORT", 8808)
+
+    # Embeddings (optional; search degrades to keyword-only without it)
+    embed_model: str = os.environ.get("SUMO_EMBED_MODEL") or ""
+
+    @property
+    def db_path(self) -> Path:
+        return self.home / "sumo.db"
+
+    @property
+    def audio_dir(self) -> Path:
+        return self.home / "audio"
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def ensure_dirs(self) -> None:
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.audio_dir.mkdir(parents=True, exist_ok=True)
+
+
+settings = Settings()
