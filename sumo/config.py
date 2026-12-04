@@ -20,8 +20,13 @@ def _default_home() -> Path:
     return Path.home() / ".sumo"
 
 
-# Load .env from cwd first (project-local wins), then from SUMO_HOME.
+# Settings are looked for in three places, first match wins per key:
+#   1. the current directory  - a project checkout you are working in
+#   2. the installed package  - so a Start Menu shortcut or a global `sumo`
+#      finds the same .env without anything being copied to SUMO_HOME
+#   3. SUMO_HOME              - machine-wide settings
 load_dotenv()
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=False)
 load_dotenv(_default_home() / ".env", override=False)
 
 

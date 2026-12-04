@@ -603,6 +603,49 @@ $('#searchInput').addEventListener('input', (ev) => {
 $('#askAllBtn').addEventListener('click', showAskAll);
 $('#actionsBtn').addEventListener('click', showActions);
 
+/* Quitting from here matters: started from the Start Menu, sumo has no window
+   to close and no console to Ctrl+C. Two clicks rather than a confirm dialog,
+   and recording is called out because stopping mid-meeting ends it. */
+let quitArmed = false;
+$('#quitBtn').addEventListener('click', async (ev) => {
+  const btn = ev.currentTarget;
+  const recording = !!state.status?.recording?.recording;
+
+  if (!quitArmed) {
+    quitArmed = true;
+    btn.classList.add('armed');
+    btn.textContent = recording ? 'Recording — click again to stop & quit' : 'Click again to quit';
+    setTimeout(() => {
+      if (!quitArmed) return;
+      quitArmed = false;
+      btn.classList.remove('armed');
+      btn.textContent = 'Quit sumo';
+    }, 5000);
+    return;
+  }
+
+  quitArmed = false;
+  btn.disabled = true;
+  btn.textContent = recording ? 'Finishing transcript…' : 'Shutting down…';
+  (state.timers || []).forEach(clearInterval);  // stop polling a dying daemon
+  try {
+    if (recording) await api('/record/stop', { method: 'POST', body: {} });
+    await api('/shutdown', { method: 'POST', body: {} });
+  } catch (err) {
+    // A daemon that exits before answering looks like a network error; that is
+    // success, not failure.
+    if (!/Failed to fetch|NetworkError|load failed/i.test(String(err))) {
+      toast(`Could not stop sumo: ${err.message}`);
+      btn.disabled = false;
+      btn.textContent = 'Quit sumo';
+      return;
+    }
+  }
+  document.body.innerHTML =
+    '<div class="goodbye"><h1>sumo has stopped.</h1>'
+    + '<p>Start it again from the Start Menu, or run <code>sumo app</code>.</p></div>';
+});
+
 /* --------------------------------------------------------------- boot */
 
 (async function boot() {
@@ -611,11 +654,13 @@ $('#actionsBtn').addEventListener('click', showActions);
   if (state.meetings.length) openMeeting(state.meetings[0].uid);
 
   let lastRecording = false;
-  setInterval(async () => {
-    await refreshStatus();
-    const recording = !!state.status?.recording?.recording;
-    if (lastRecording && !recording) setTimeout(refreshMeetings, 1500);
-    lastRecording = recording;
-  }, 2000);
-  setInterval(refreshMeetings, 15000);
+  state.timers = [
+    setInterval(async () => {
+      await refreshStatus();
+      const recording = !!state.status?.recording?.recording;
+      if (lastRecording && !recording) setTimeout(refreshMeetings, 1500);
+      lastRecording = recording;
+    }, 2000),
+    setInterval(refreshMeetings, 15000),
+  ];
 })();

@@ -131,6 +131,22 @@ input, textarea, select { font: inherit; color: inherit; }
 }
 .linkbtn:hover { background: var(--panel-2); color: var(--ink); }
 
+.linkbtn.quit { color: var(--ink-3); }
+.linkbtn.quit:hover { color: var(--ink); }
+.linkbtn.quit.armed { color: var(--rec); font-weight: 550; }
+.linkbtn.quit:disabled { color: var(--ink-3); background: none; }
+
+.goodbye {
+  display: grid; place-content: center; gap: 6px;
+  height: 100vh; text-align: center; color: var(--ink-2);
+  font: 14px/1.5 var(--sans, system-ui), sans-serif; background: var(--bg);
+}
+.goodbye h1 { font-size: 17px; font-weight: 550; color: var(--ink); margin: 0; }
+.goodbye code {
+  font-family: var(--mono); font-size: 12.5px; background: var(--panel-2);
+  padding: 2px 6px; border-radius: 5px;
+}
+
 /* ---------------------------------------------------------------- main */
 
 .main { overflow-y: auto; min-height: 0; }

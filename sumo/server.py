@@ -12,6 +12,7 @@ responsive while Whisper or Claude is working.
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -109,6 +110,9 @@ class AutoRecorder(threading.Thread):
 
 watcher: AutoRecorder | None = None
 
+# Set by serve(); /api/shutdown flips its should_exit to stop the daemon.
+_server: Any = None
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -173,6 +177,22 @@ def status() -> dict[str, Any]:
         "whisper": {"model": settings.whisper_model, "device": settings.whisper_device},
         "home": str(settings.home),
     }
+
+
+@app.post("/api/shutdown")
+def shutdown() -> dict[str, Any]:
+    """Ask the daemon to exit.
+
+    There is no console to Ctrl+C when sumo is started from the Start Menu, so
+    this is how `sumo stop` reaches it. Shutdown is graceful: uvicorn finishes
+    in-flight requests and runs the lifespan teardown, which waits for any
+    recording to finish transcribing.
+    """
+    if _server is None:
+        raise HTTPException(501, "This daemon was not started by sumo serve.")
+    recording = pipeline.recorder.active
+    _server.should_exit = True
+    return {"stopping": True, "finishing_recording": recording}
 
 
 @app.get("/api/devices")
@@ -370,13 +390,51 @@ else:  # pragma: no cover
         return JSONResponse({"error": f"web assets not found at {WEB_DIR}"}, status_code=500)
 
 
+def _redirect_output_if_headless() -> Path | None:
+    """Give uvicorn somewhere to log when there is no console.
+
+    Under pythonw.exe - which is how a Start Menu shortcut launches us, so that
+    no console window appears - sys.stdout and sys.stderr are None. uvicorn's
+    logging handler writes to stderr on startup, which then raises and kills the
+    process with exit code 1 before it ever binds the port, invisibly. Pointing
+    both at a log file keeps the windowless launch working and leaves something
+    to read when it does not.
+    """
+    if sys.stderr is not None and sys.stdout is not None:
+        return None
+    settings.ensure_dirs()
+    log_path = settings.home / "serve.log"
+    stream = open(log_path, "a", buffering=1, encoding="utf-8", errors="replace")
+    sys.stdout = stream
+    sys.stderr = stream
+    return log_path
+
+
 def serve(host: str | None = None, port: int | None = None, reload: bool = False) -> None:
+    global _server
     import uvicorn
 
-    uvicorn.run(
-        "sumo.server:app" if reload else app,
+    _redirect_output_if_headless()
+
+    if reload:
+        # The reloader runs the app in a child process, which this one cannot
+        # reach to shut down; `sumo stop` is not available in that mode.
+        uvicorn.run(
+            "sumo.server:app",
+            host=host or settings.host,
+            port=port or settings.port,
+            reload=True,
+            log_level="info",
+        )
+        return
+
+    # Built by hand rather than via uvicorn.run() so /api/shutdown has a server
+    # object to stop.
+    config = uvicorn.Config(
+        app,
         host=host or settings.host,
         port=port or settings.port,
-        reload=reload,
         log_level="info",
     )
+    _server = uvicorn.Server(config)
+    _server.run()

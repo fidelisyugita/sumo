@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import platform
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -117,6 +120,227 @@ def cmd_serve(args) -> None:
     if settings.auto_record:
         print("Auto-record is ON: recording will start when a meeting window appears.")
     serve(host=host, port=port, reload=args.reload)
+
+
+def _daemon_is_up(base_url: str, timeout: float = 1.5) -> bool:
+    import urllib.error
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"{base_url}/api/status", timeout=timeout):
+            return True
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def cmd_app(args) -> None:
+    """Open the web UI, starting the daemon first if it is not already up.
+
+    This is what the Start Menu shortcut runs. It is deliberately idempotent:
+    double-clicking it twice opens a second tab rather than failing on a port
+    that is already bound.
+    """
+    import threading
+    import webbrowser
+
+    base_url = settings.base_url
+    if _daemon_is_up(base_url):
+        webbrowser.open(base_url)
+        return
+
+    from .server import serve
+
+    # Open the browser once the port answers, then hand this thread to uvicorn.
+    def _open_when_ready() -> None:
+        for _ in range(60):
+            if _daemon_is_up(base_url, timeout=0.5):
+                webbrowser.open(base_url)
+                return
+            time.sleep(0.5)
+
+    threading.Thread(target=_open_when_ready, daemon=True).start()
+    if sys.stdout is not None:
+        print(f"sumo is running at {base_url}")
+    serve()
+
+
+def cmd_stop(args) -> None:
+    """Shut the background daemon down.
+
+    The web UI's Quit button is the usual way; this is the same thing from a
+    terminal, and the way out if the browser is closed.
+    """
+    import urllib.error
+    import urllib.request
+
+    base_url = settings.base_url
+    if not _daemon_is_up(base_url):
+        print(f"sumo is not running (nothing is listening at {base_url}).")
+        return
+
+    try:
+        with urllib.request.urlopen(f"{base_url}/api/status", timeout=5) as resp:
+            recording = json.loads(resp.read().decode()).get("recording", {}).get("recording")
+    except (urllib.error.URLError, OSError, ValueError):
+        recording = False
+
+    if recording and not args.force:
+        print(
+            "A recording is in progress, so sumo was left running.\n"
+            "Stop it first (the Record button, or 'sumo record-stop'), or use\n"
+            "'sumo stop --force' to end the recording and shut down.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    req = urllib.request.Request(f"{base_url}/api/shutdown", data=b"{}", method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = json.loads(resp.read().decode() or "{}")
+    except urllib.error.URLError as exc:
+        print(f"Could not reach the sumo daemon: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+
+    if body.get("finishing_recording"):
+        print("Finishing the recording and writing its transcript...")
+
+    for _ in range(120):
+        if not _daemon_is_up(base_url, timeout=0.5):
+            print("sumo stopped.")
+            return
+        time.sleep(0.5)
+    print(
+        "sumo is taking a long time to stop - it may still be transcribing.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+
+def cmd_record_stop(args) -> None:
+    """Stop the recording the daemon is making, leaving it running."""
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(f"{settings.base_url}/api/record/stop", data=b"{}",
+                                 method="POST", headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as exc:
+        print(exc.read().decode() or str(exc), file=sys.stderr)
+        raise SystemExit(1)
+    except urllib.error.URLError as exc:
+        print(f"The sumo daemon is not reachable at {settings.base_url} ({exc}).", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"Stopped {body.get('uid')} - transcribing in the background.")
+
+
+def cmd_install(args) -> None:
+    """Put sumo in the Start Menu.
+
+    The shortcut targets pythonw.exe, which is signed by the Python Software
+    Foundation. pip's generated sumo.exe is unsigned and unique per machine, so
+    Windows Smart App Control blocks it on sight - a shortcut to the signed
+    interpreter is the way to get a double-clickable sumo without code signing.
+    """
+    if platform.system() != "Windows":
+        print(
+            "sumo install currently only creates Windows Start Menu entries.\n"
+            f"On this platform, run: {sys.executable} -m sumo app",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    target = pythonw if pythonw.exists() else Path(sys.executable)
+
+    programs = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    # One entry only. Quitting is the web UI's Quit button, or `sumo stop`.
+    entries = [
+        (programs / "sumo.lnk", "-m sumo app", "Record and review meetings with sumo"),
+    ]
+    if args.desktop:
+        entries.append((Path.home() / "Desktop" / "sumo.lnk", "-m sumo app", "Record and review meetings with sumo"))
+
+    ps = []
+    for lnk, arguments, description in entries:
+        ps.append(
+            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');"
+            "$s.TargetPath = '{target}';"
+            "$s.Arguments = '{arguments}';"
+            "$s.WorkingDirectory = '{cwd}';"
+            "$s.Description = '{description}';"
+            "$s.IconLocation = '{icon}';"
+            "$s.Save()".format(
+                lnk=lnk,
+                target=target,
+                arguments=arguments,
+                description=description,
+                cwd=Path(__file__).resolve().parent.parent,
+                icon=f"{Path(sys.executable).parent / 'python.exe'},0",
+            )
+        )
+    locations = [lnk for lnk, _, _ in entries]
+
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", "; ".join(ps)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        print(f"Could not create the shortcut: {proc.stderr.strip()}", file=sys.stderr)
+        raise SystemExit(1)
+
+    for lnk in locations:
+        print(f"created {lnk}")
+
+    shim, on_path = _install_path_shim()
+    print(f"created {shim}")
+    if not on_path:
+        print(f"added {shim.parent} to your PATH - open a new terminal to pick it up")
+
+    print("\nSearch the Start Menu for 'sumo', or run 'sumo app'.")
+    if target.name != "pythonw.exe":
+        print("Note: pythonw.exe was not found, so a console window will appear.", file=sys.stderr)
+
+
+def _install_path_shim() -> tuple[Path, bool]:
+    """Put a `sumo` command on PATH.
+
+    A .cmd rather than pip's sumo.exe, for the same reason the shortcut targets
+    pythonw.exe: cmd.exe is signed, so Smart App Control runs it.
+    """
+    bin_dir = Path.home() / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shim = bin_dir / "sumo.cmd"
+    python = Path(sys.executable)
+    shim.write_text(
+        "@echo off\r\n"
+        "rem Generated by `sumo install`. A .cmd, not an .exe: Windows Smart App\r\n"
+        "rem Control blocks pip's generated sumo.exe, but cmd.exe itself is signed.\r\n"
+        f'"{python}" -m sumo %*\r\n',
+        encoding="utf-8",
+    )
+
+    on_path = any(
+        Path(part.strip('"')) == bin_dir for part in os.environ.get("PATH", "").split(os.pathsep) if part
+    )
+    if not on_path:
+        subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$p = [Environment]::GetEnvironmentVariable('Path','User');"
+                f"if (($p -split ';') -notcontains '{bin_dir}') {{"
+                f"[Environment]::SetEnvironmentVariable('Path', $p + ';{bin_dir}', 'User') }}",
+            ],
+            capture_output=True,
+            text=True,
+        )
+    return shim, on_path
 
 
 def cmd_mcp(args) -> None:
@@ -325,6 +549,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int)
     p.add_argument("--reload", action="store_true")
     p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("app", help="open the web UI, starting the daemon if needed")
+    p.set_defaults(func=cmd_app)
+
+    p = sub.add_parser("stop", help="shut down the background daemon")
+    p.add_argument("--force", action="store_true", help="stop even if a recording is in progress")
+    p.set_defaults(func=cmd_stop)
+
+    p = sub.add_parser("record-stop", help="stop the recording, leaving the daemon running")
+    p.set_defaults(func=cmd_record_stop)
+
+    p = sub.add_parser("install", help="add sumo to the Windows Start Menu")
+    p.add_argument("--desktop", action="store_true", help="also put a shortcut on the desktop")
+    p.set_defaults(func=cmd_install)
 
     p = sub.add_parser("mcp", help="run the MCP server on stdio (for Claude Code / Desktop)")
     p.set_defaults(func=cmd_mcp)

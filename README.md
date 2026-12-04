@@ -32,7 +32,37 @@ leaves the machine at all.
 python -m venv .venv
 .venv\Scripts\python -m pip install -e .
 copy .env.example .env
+.venv\Scripts\python -m sumo install
 ```
+
+That last line adds **sumo** to the Start Menu and puts a `sumo` command on your
+PATH, so day to day you never open this folder again: hit Start, type `sumo`,
+and the web UI comes up. Settings are read from this checkout's `.env` wherever
+you launch from, so nothing needs copying.
+
+It is also the answer to a Windows 11 puzzle. pip installs a `sumo.exe`
+alongside, and **Smart App Control blocks it** — *"An Application Control policy
+has blocked this file"*. That shim is generated on your machine, unsigned and
+unique, so it has neither a signature nor any cloud reputation, and SAC refuses
+it by default. The Start Menu entry sidesteps this by pointing at `pythonw.exe`,
+which is signed by the Python Software Foundation, and the PATH shim is a `.cmd`,
+which runs under the signed `cmd.exe`. Don't disable SAC to "fix" this: turning
+it off is a one-way door that needs a Windows reinstall to undo.
+
+The rest of this README writes commands as `python -m sumo ...`, which is what
+you need when working *in* the checkout. **Activate the venv in each new
+terminal** for those:
+
+```powershell
+.venv\Scripts\Activate.ps1          # the prompt gains a (.venv) prefix
+```
+
+Skip that and `python` means your *system* Python, which has none of sumo's
+dependencies. The failure is misleading: from inside the project folder Python
+finds the `sumo\` directory sitting there and imports it happily, then dies on
+the first dependency — so the error names `fastapi` when the real problem is the
+interpreter. If you would rather not activate, call it directly instead;
+`.venv\Scripts\python -m sumo ...` works from any directory.
 
 Then give it a model for the summarizing and translating. Either works; you need
 only one.
@@ -41,12 +71,11 @@ only one.
 download a model, and start its server — Developer tab → *Start Server*, or:
 
 ```powershell
-& "$env:USERPROFILE\.lmstudio\bin\lms.exe" load <model> --context-length 16384
+& "$env:USERPROFILE\.lmstudio\bin\lms.exe" load <model>
 & "$env:USERPROFILE\.lmstudio\bin\lms.exe" server start
 ```
 
-sumo finds it on `http://127.0.0.1:1234/v1`, uses whatever model is loaded, and
-reads the context window off the server. Any OpenAI-compatible server works —
+sumo finds it on `http://127.0.0.1:1234/v1`. Any OpenAI-compatible server works —
 point `SUMO_LOCAL_BASE_URL` at it:
 
 | Server | URL |
@@ -55,6 +84,22 @@ point `SUMO_LOCAL_BASE_URL` at it:
 | Ollama | `http://127.0.0.1:11434/v1` |
 | llama.cpp `llama-server` | `http://127.0.0.1:8080/v1` |
 | AMD Lemonade (Ryzen AI NPU) | `http://127.0.0.1:8000/api/v1` |
+
+By default sumo uses whatever the server has loaded and asks it how big the
+context window is. That is convenient but not deterministic — **pin both in
+`.env` once you have settled on a model**:
+
+```ini
+SUMO_LOCAL_MODEL=lmstudio-community/your-model
+SUMO_LOCAL_CONTEXT=32768
+```
+
+Left blank, `SUMO_LOCAL_MODEL` falls through to the first chat model the server
+lists, so a second downloaded model can silently take over — and a much larger
+one turns a two-minute job into twenty. `SUMO_LOCAL_CONTEXT=0` has a subtler
+edge: an *unloaded* model reports a far smaller window than it actually loads
+with, so if the server unloads between sessions, long meetings get chunked much
+harder than they need to be.
 
 **Claude (better, faster, costs money).** Put `ANTHROPIC_API_KEY` in `.env`. The
 API bills prepaid credits and needs a card; it is separate from a Claude.ai
@@ -66,20 +111,45 @@ else Claude), `local`, or `anthropic`.
 Check everything is wired up:
 
 ```powershell
-.venv\Scripts\python -m sumo doctor
+python -m sumo doctor
 ```
 
-> Run commands as `python -m sumo ...`. A `sumo` shortcut is also installed, but
-> on Windows machines with Smart App Control enabled the generated `.exe` shim
-> can be blocked, while `python -m sumo` always works.
+It prints the devices, models and backend it has actually resolved — the fastest
+way to confirm a change landed.
+
+> Always invoke it as `python -m sumo ...`. A `sumo.exe` shortcut is installed
+> too, but Windows 11's Smart App Control can block pip's generated `.exe`
+> shims, while the module form always works.
 
 ## Use it
 
 ### The app
 
+Start Menu → **sumo**, or from anywhere:
+
 ```powershell
-python -m sumo serve
+sumo app          # starts the daemon if needed, then opens the browser
 ```
+
+Running it twice is harmless — it notices the daemon is already up and just
+opens a tab. `python -m sumo serve` still runs the daemon in the foreground when
+you want to watch its log.
+
+Closing the browser leaves the daemon running, which is usually what you want —
+it is what the MCP recording controls talk to. To actually shut it down, use
+**Quit sumo** at the bottom of the sidebar. It asks for a second click, and says
+so when a recording is in progress, because quitting ends the meeting.
+
+The same from a terminal:
+
+```powershell
+sumo stop            # refuses if a recording is in progress
+sumo stop --force    # stops the recording first, then exits
+sumo record-stop     # just end the recording, leave sumo running
+```
+
+Either way the transcript is written before the process exits, so a meeting is
+never lost to a shutdown.
 
 Open <http://127.0.0.1:8808>. Hit **Record** when your meeting starts, hit it
 again when it ends. A minute later you have a summary, action items, a
@@ -175,7 +245,8 @@ Everything lives in `.env` (see `.env.example`). The ones that matter:
 |---|---|---|
 | `SUMO_LLM_PROVIDER` | `auto` | `auto`, `local`, or `anthropic` |
 | `SUMO_LOCAL_BASE_URL` | `http://127.0.0.1:1234/v1` | LM Studio; Ollama is `:11434/v1` |
-| `SUMO_LOCAL_MODEL` | whatever is loaded | |
+| `SUMO_LOCAL_MODEL` | whatever is loaded | Pin it — blank picks the first model the server lists |
+| `SUMO_LOCAL_CONTEXT` | `0` (ask the server) | Pin it too; an unloaded model under-reports its window |
 | `SUMO_LOCAL_CONTEXT_CAP` | `32768` | Ceiling on the window sumo will fill |
 | `ANTHROPIC_API_KEY` | — | Only needed for the `anthropic` provider |
 | `SUMO_MODEL` | `claude-opus-5` | |
@@ -206,6 +277,21 @@ play.
 
 **Windows** — works out of the box; WASAPI loopback needs no extra software.
 
+Loopback is a digital tap on whatever your current output device is being sent,
+not a microphone listening to your speakers, so **headphones work exactly like
+speakers** — as do docks, HDMI monitors and USB headsets. Headphones are in fact
+the better setup: nothing the other party says can bleed acoustically into your
+mic, which keeps the two tracks cleanly separated.
+
+The device is resolved once, when recording starts. **Changing output device
+mid-meeting** — unplugging headphones, a Bluetooth link dropping — leaves capture
+bound to the endpoint that went away, and that track falls silent rather than
+following you. Bluetooth has a further wrinkle: when an app opens the headset's
+microphone, Windows switches the device from A2DP ("Headphones") to hands-free
+("Headset"), which is a *different endpoint* at 8–16 kHz. Pick your device
+before you hit Record, and `python -m sumo status` will show live input levels
+if you want to confirm audio is arriving.
+
 **Linux** — PulseAudio/PipeWire expose output monitors as capture sources, which
 sumo finds automatically.
 
@@ -213,6 +299,13 @@ sumo finds automatically.
 (`brew install blackhole-2ch`), route your output through it, and sumo will pick
 it up. Microphone-only recording works without it (`--no-mic` / `--no-system`
 select tracks). Window detection is Windows-only; recording is not.
+
+**Windowless launch.** The Start Menu shortcut runs under `pythonw.exe` so no
+console window appears, and `pythonw` has no `sys.stderr` — uvicorn's startup
+logging writes to it, raises, and the process dies with exit code 1 before it
+ever binds the port, with nothing printed anywhere. `serve()` therefore points
+both streams at `~/.sumo/serve.log` when it finds itself headless. That log is
+the first place to look if the Start Menu entry seems to do nothing.
 
 **Smart App Control** (Windows 11) blocks unsigned native extensions. Two
 packages trip over this: `mcp` 2.x, which is why this project pins `mcp<2`, and
@@ -227,17 +320,42 @@ good at. Translation they handle well too. What suffers most at small sizes is
 Q&A over many meetings, where the answer depends on holding several excerpts in
 mind at once.
 
-Rough guide, assuming 4-bit quants:
+Rough guide, assuming 4-bit quants and a **discrete** GPU:
 
 | RAM | Model size | Expect |
 |---|---|---|
 | 8–16 GB | 3–4B | Fast, fine for summaries, weaker at translation nuance |
-| 16–32 GB | 7–14B | The sweet spot — good summaries and translation |
+| 16–32 GB | 7–14B | Good summaries and translation |
 | 32 GB+ | 24–32B | Noticeably better reasoning over multiple meetings |
 
 **Speed matters more than quality here.** A one-hour meeting is roughly 9,000
 words, and sumo may make several passes over it. On GPU that is minutes; on CPU
-it can be the better part of an hour.
+it can be the better part of an hour. Err smaller than that table suggests — a
+model that is better but takes twenty minutes is a model you stop using.
+
+> ### Integrated GPUs: halve your expectations
+>
+> On an iGPU, "GPU memory" *is* system RAM, and the Vulkan backend generally
+> keeps a host **and** a device copy of the weights — so a model costs roughly
+> **twice its file size** in RAM, not once.
+>
+> Measured on a Ryzen AI 7 350 / Radeon 860M with 27.8 GB, summarize +
+> translate + ask over a 5-minute meeting:
+>
+> | Model | On disk | RAM resident | Three jobs |
+> |---|---|---|---|
+> | Gemma 4 E4B (7.5B) | 6.33 GB | **9.9 GB** | **134s** |
+> | Gemma 4 12B QAT | 7.15 GB | **17.5 GB** | **929s** |
+>
+> The 12B is the "sweet spot" size for 27.8 GB by the table above, and in
+> practice it filled RAM until Windows paged to disk, and took 15 minutes on a
+> *five-minute* meeting. Neither model invented anything and both cited
+> timestamps correctly; the larger one was simply more complete. Speed decided
+> it long before quality got a vote.
+>
+> Keep the model unloaded between sessions — LM Studio's just-in-time loading
+> brings it back on the next request for a few seconds' penalty, which is a good
+> trade for ~10 GB.
 
 **On NPUs.** llama.cpp — and so LM Studio and Ollama — has no NPU backend, so a
 Ryzen AI / Core Ultra NPU sits idle no matter what you load there. Reaching it
@@ -255,7 +373,9 @@ python -m sumo doctor
 ```
 
 If the model is running on CPU when you have a usable GPU, that is a runtime
-problem in LM Studio, not in sumo — look at its hardware settings first.
+problem in LM Studio, not in sumo — look at its hardware settings first. Vulkan
+failing to create a device is often cleared by a reboot, so try that before
+reinstalling drivers.
 
 ## Privacy
 
@@ -273,7 +393,7 @@ audio in any case.
 ## Development
 
 ```powershell
-.venv\Scripts\python -m pytest tests/ -q
+python -m pytest tests/ -q
 ```
 
 ```
