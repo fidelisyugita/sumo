@@ -379,14 +379,26 @@ class Recorder:
             self.session = session
             return session.status()
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self, wait: bool = False) -> dict[str, Any]:
+        """Stop the recording.
+
+        ``wait`` blocks until the transcript is written. The HTTP handler leaves
+        it False so the request returns at once, but anything that is about to
+        end the process must pass True: finalization drains the transcription
+        queue on a daemon thread, which the interpreter kills on its way out,
+        taking an unwritten transcript with it.
+        """
         with self._lock:
             session = self.session
             if session is None:
                 raise RuntimeError("Not recording.")
-            meeting_id = session.stop(wait=False)
+            meeting_id = session.stop(wait=wait)
             self.session = None
-        return {"meeting_id": meeting_id, "uid": session.uid, "status": "processing"}
+        return {
+            "meeting_id": meeting_id,
+            "uid": session.uid,
+            "status": "done" if wait else "processing",
+        }
 
     def status(self) -> dict[str, Any]:
         session = self.session

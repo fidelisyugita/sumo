@@ -122,7 +122,10 @@ async def lifespan(app: FastAPI):
     if watcher:
         watcher.stop()
     if pipeline.recorder.active:
-        pipeline.recorder.stop()
+        # wait=True: finalization runs on a daemon thread, so returning early
+        # here would let the interpreter exit mid-transcription.
+        print("[sumo] finishing the recording in progress before shutting down...")
+        pipeline.recorder.stop(wait=True)
 
 
 app = FastAPI(title="sumo", version="0.1.0", lifespan=lifespan)
