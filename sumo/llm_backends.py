@@ -17,6 +17,7 @@ that quietly ignores the first half of the meeting.
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from typing import Any, Protocol
@@ -70,6 +71,8 @@ class LocalBackend:
         self.context_tokens = context_tokens or settings.local_context or 8192
         self.timeout = timeout or settings.local_timeout
         self._probe_error = ""
+        # Set when a server accepts response_format and then ignores it.
+        self._ignores_schema = False
 
     @property
     def name(self) -> str:
@@ -193,14 +196,18 @@ class LocalBackend:
             "temperature": 0.2,
             "stream": False,
         }
-        if json_schema is not None:
+        # Once a server has shown it ignores response_format, stop paying for the
+        # round trip that proves it again: ask for the shape in words up front.
+        if json_schema is not None and self._ignores_schema:
+            payload["messages"] = _nudge_json(payload["messages"], json_schema)
+        elif json_schema is not None:
             payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {"name": "result", "strict": True, "schema": json_schema},
             }
 
         try:
-            return self._post_chat(payload)
+            text = self._post_chat(payload)
         except urllib.error.HTTPError as exc:
             body = exc.read().decode(errors="replace")[:400]
             # Plenty of local servers reject response_format, or the loaded model
@@ -215,6 +222,24 @@ class LocalBackend:
                 f"Could not reach the local model at {self.base_url} ({exc.reason}). "
                 "Is the LM Studio server running?"
             ) from exc
+
+        # A server can also accept response_format and then ignore it - FastFlowLM
+        # does. That is worse than rejecting it, because the reply is valid JSON
+        # of the model's own invention, so nothing raises and the caller quietly
+        # renders whichever fields it recognises: a summary stripped to its title.
+        # Check the shape we asked for, and if it is wrong, ask again in words.
+        if json_schema is not None and _missing_schema_keys(text, json_schema):
+            if "response_format" in payload:
+                self._ignores_schema = True
+            payload.pop("response_format", None)
+            payload["messages"] = _nudge_json(payload["messages"], json_schema)
+            try:
+                retry = self._post_chat(payload)
+            except urllib.error.URLError:
+                return text
+            # Keep whichever attempt actually carried the required keys.
+            return text if _missing_schema_keys(retry, json_schema) else retry
+        return text
 
     def _post_chat(self, payload: dict) -> str:
         req = urllib.request.Request(
@@ -242,6 +267,32 @@ class LocalBackend:
                 "answer. Try a larger max context, or a non-reasoning model."
             )
         return text.strip()
+
+
+def _missing_schema_keys(text: str, schema: dict) -> list[str]:
+    """Which required top-level keys the reply failed to provide.
+
+    Unparseable text counts as missing everything: the retry costs one call and
+    a wrong shape costs the user their summary.
+    """
+    required = schema.get("required") or []
+    if not required:
+        return []
+    body = text.strip()
+    if body.startswith("```"):
+        body = re.sub(r"^```[a-zA-Z]*\s*", "", body)
+        body = re.sub(r"```\s*$", "", body).strip()
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", body, re.DOTALL)
+        try:
+            data = json.loads(match.group(0)) if match else None
+        except json.JSONDecodeError:
+            data = None
+    if not isinstance(data, dict):
+        return list(required)
+    return [k for k in required if k not in data]
 
 
 def _nudge_json(messages: list[dict], schema: dict) -> list[dict]:

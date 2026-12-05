@@ -25,13 +25,10 @@ def _fmt_duration(seconds: float) -> str:
 
 
 def _resolve(ref: str):
+    # 'last' and 'current' are resolved by db.get_meeting, so the CLI and the
+    # MCP tools accept exactly the same references.
     row = db.get_meeting(ref)
     if row is None:
-        # Convenience: 'last' means the most recent meeting.
-        if ref in {"last", "latest"}:
-            rows = db.list_meetings(limit=1)
-            if rows:
-                return rows[0]
         print(f"No meeting matching '{ref}'. Run 'sumo list' to see what you have.", file=sys.stderr)
         raise SystemExit(1)
     return row

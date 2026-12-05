@@ -165,11 +165,32 @@ def update_meeting(meeting_id: int, **fields: Any) -> None:
 
 
 def get_meeting(ref: str | int) -> sqlite3.Row | None:
+    """Look a meeting up by id, uid, or the aliases 'last' and 'current'.
+
+    'current' is the meeting being recorded right now, which is simply the most
+    recent one that has not finished. Resolving the aliases here rather than in
+    the CLI means the MCP tools get them too - asking about a meeting in
+    progress is a single call, which matters when it is happening live.
+    """
     conn = connect()
     if isinstance(ref, int) or (isinstance(ref, str) and ref.isdigit()):
         row = conn.execute("SELECT * FROM meetings WHERE id=?", (int(ref),)).fetchone()
         if row:
             return row
+
+    # id DESC breaks ties: two meetings can share a started_at to the second,
+    # and without it SQLite is free to return either.
+    alias = str(ref).strip().lower()
+    if alias in {"last", "latest"}:
+        return conn.execute(
+            "SELECT * FROM meetings ORDER BY started_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+    if alias in {"current", "live", "now"}:
+        return conn.execute(
+            "SELECT * FROM meetings WHERE ended_at IS NULL "
+            "ORDER BY started_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+
     return conn.execute("SELECT * FROM meetings WHERE uid=?", (str(ref),)).fetchone()
 
 
@@ -179,11 +200,11 @@ def list_meetings(limit: int = 50, offset: int = 0, query: str | None = None) ->
         like = f"%{query}%"
         return conn.execute(
             "SELECT * FROM meetings WHERE title LIKE ? OR app LIKE ? "
-            "ORDER BY started_at DESC LIMIT ? OFFSET ?",
+            "ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?",
             (like, like, limit, offset),
         ).fetchall()
     return conn.execute(
-        "SELECT * FROM meetings ORDER BY started_at DESC LIMIT ? OFFSET ?", (limit, offset)
+        "SELECT * FROM meetings ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?", (limit, offset)
     ).fetchall()
 
 

@@ -109,7 +109,7 @@ def search_meetings(query: str, meeting: str | None = None, limit: int = 12) -> 
 
     Args:
         query: What to look for.
-        meeting: Restrict to one meeting (uid or id). Omit to search everything.
+        meeting: Restrict to one meeting (uid, id, 'current' for the live meeting, or 'last'). Omit to search everything.
         limit: Maximum passages to return.
     """
     mid = int(_meeting(meeting)["id"]) if meeting else None
@@ -137,7 +137,7 @@ def get_transcript(
     """Get the transcript of a meeting, optionally a time slice or a translation.
 
     Args:
-        meeting: Meeting uid or id.
+        meeting: Meeting uid or id, or 'current' for the meeting being recorded right now, or 'last'.
         start_s: Start offset in seconds.
         end_s: End offset in seconds.
         lang: 'source' for the original, or a language name/code already translated.
@@ -160,7 +160,7 @@ def summarize_meeting(meeting: str, force: bool = False) -> dict:
     """Generate (or regenerate) the summary of a meeting.
 
     Args:
-        meeting: Meeting uid or id.
+        meeting: Meeting uid or id, or 'current' for the meeting being recorded right now, or 'last'.
         force: Regenerate even if a summary already exists.
     """
     row = _meeting(meeting)
@@ -175,7 +175,7 @@ def translate_meeting(meeting: str, target_lang: str, kind: str = "summary") -> 
     Results are cached, so asking again for the same language is instant.
 
     Args:
-        meeting: Meeting uid or id.
+        meeting: Meeting uid or id, or 'current' for the meeting being recorded right now, or 'last'.
         target_lang: Target language, e.g. 'Indonesian', 'Japanese', 'fr'.
         kind: 'summary' or 'transcript'.
     """
@@ -193,7 +193,7 @@ def ask_meetings(question: str, meeting: str | None = None, limit: int = 12) -> 
 
     Args:
         question: The question to answer.
-        meeting: Restrict to one meeting (uid or id). Omit to use all meetings.
+        meeting: Restrict to one meeting (uid, id, 'current' for the live meeting, or 'last'). Omit to use all meetings.
         limit: How many passages to retrieve as evidence.
     """
     mid = int(_meeting(meeting)["id"]) if meeting else None
@@ -205,7 +205,7 @@ def open_action_items(meeting: str | None = None) -> dict:
     """List action items that are still open, across meetings or for one meeting.
 
     Args:
-        meeting: Restrict to one meeting (uid or id). Omit for all meetings.
+        meeting: Restrict to one meeting (uid, id, 'current' for the live meeting, or 'last'). Omit for all meetings.
     """
     mid = int(_meeting(meeting)["id"]) if meeting else None
     items = db.get_action_items(mid, only_open=True)

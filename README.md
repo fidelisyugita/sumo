@@ -201,6 +201,28 @@ Tools exposed: `list_meetings`, `get_meeting`, `search_meetings`,
 Reads hit the database directly. The two recording controls talk to the
 `sumo serve` daemon over loopback, so they need it running.
 
+### Asking about a meeting while it is still happening
+
+Transcription runs *during* the recording — each chunk is written to the
+database as it is transcribed, and an FTS trigger indexes it on insert — so the
+MCP tools can see a meeting in progress, not just finished ones. Anywhere a
+meeting is expected, `current` means the one being recorded right now and `last`
+the most recent; the CLI takes them too (`sumo transcript current`).
+
+That makes a useful live pattern: with the meeting recording, ask Claude for a
+question worth putting to the room. It calls `get_transcript` with `start_s` set
+to the last few minutes and reasons over the raw material itself.
+
+Use `get_transcript` rather than `ask_meetings` for this. `ask_meetings` routes
+through *sumo's* configured model, so on a local setup a 4B model answers
+instead of Claude — right for a cited answer from the archive, wrong when you
+want the better model's judgement.
+
+One limit: semantic search only covers finished meetings, because embeddings are
+built when a recording is finalized. Mid-meeting retrieval is keyword-only, so
+`search_meetings` will miss paraphrases in the live portion. Reading the
+transcript tail directly avoids the problem entirely.
+
 ## How it works
 
 **Capture.** Two tracks are recorded separately: a loopback of your output
@@ -434,14 +456,47 @@ Studio has anything newer, `--channel beta` included.
 **On NPUs.** llama.cpp — and so LM Studio and Ollama — has no NPU backend, so a
 Ryzen AI / Core Ultra NPU sits idle no matter what you load there. Reaching it
 needs a different runtime. AMD's Lemonade serves an OpenAI-compatible API backed
-by ONNX Runtime GenAI, and FastFlowLM (`flm serve <model>`) targets XDNA/XDNA2
-directly — `flm validate` reports the NPU and driver it found. Either way sumo
-talks to them with no code change, just a different `SUMO_LOCAL_BASE_URL`. The
-catch is that only models pre-converted to that runtime's format will run, which
-is a much shorter list than GGUF, and FLM ships unsigned (see the Smart App
-Control note above). Whisper is
-unaffected either way: CTranslate2 targets CPU and CUDA only, so transcription
-stays on the CPU regardless of what accelerator you have.
+by ONNX Runtime GenAI, and FastFlowLM (`flm serve <model> --port 11435`) targets
+XDNA/XDNA2 directly — `flm validate` reports the NPU and driver it found. Either
+way sumo talks to them with no code change, just a different
+`SUMO_LOCAL_BASE_URL`. The catch is that only models pre-converted to that
+runtime's format will run, which is a much shorter list than GGUF, and FLM ships
+unsigned (see the Smart App Control note above).
+
+**It is worth the trouble.** The *same model* — Gemma 4 E4B — ran the same three
+jobs in **162.8s on an XDNA2 NPU against 311.8s on the iGPU**, and left the GPU
+idle, which is the only configuration where recording and summarizing can
+comfortably overlap. Three things to know before relying on it:
+
+- **Pin `SUMO_LOCAL_MODEL`.** FLM's `/v1/models` advertises its whole catalogue,
+  not what you have downloaded, so a blank setting will pick a model that is not
+  installed.
+- **FLM ignores `response_format`.** It accepts the request, returns HTTP 200,
+  and then answers in whatever JSON shape it likes. That is worse than refusing,
+  because nothing raises: sumo used to render only the fields it recognised, so
+  a summary with four topics and fifteen details arrived as a title and one
+  paragraph. `LocalBackend` now checks the reply for the keys it asked for and
+  re-asks in words when they are missing, then remembers that the server does
+  this and skips straight to the worded form. Correct output costs one extra
+  round trip on the first call only.
+- **Small models are inconsistent at structured output**, even so. The 4B
+  produced a full summary on one run and a stub on the next, and occasionally
+  returns JSON that fails to parse. Prefer the largest model that fits.
+
+Two FLM quirks cost an hour here. It resolves its home directory from the
+process token, which outside an interactive session becomes
+`C:\WINDOWS\system32\config\systemprofile\.flm` and fails with "Access is
+denied" — set `FLM_MODEL_PATH` to the **parent** (`%USERPROFILE%\.flm`), since
+`model_path` in its `model_list.json` is the relative string `models`. And its
+tags are `name:size` (`qwen3.5:4b`), not the directory names under
+`models\`. A truncated download also fails silently and generates pure
+punctuation; `flm pull <tag> --force` re-downloads and verifies the hash.
+
+Transcription is unaffected by any of this: CTranslate2 targets CPU and CUDA
+only, so `faster-whisper` stays on the CPU regardless of what accelerator you
+have. FLM does ship `whisper-v3:turbo` for the NPU, which would be a second
+backend behind `sumo/stt/base.py` rather than a change to the pipeline — the
+interface exists for exactly that.
 
 Check what you are actually getting:
 
