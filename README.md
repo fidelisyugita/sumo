@@ -320,7 +320,7 @@ good at. Translation they handle well too. What suffers most at small sizes is
 Q&A over many meetings, where the answer depends on holding several excerpts in
 mind at once.
 
-Rough guide, assuming 4-bit quants and a **discrete** GPU:
+Rough guide, assuming 4-bit quants, a **dense** model and a **discrete** GPU:
 
 | RAM | Model size | Expect |
 |---|---|---|
@@ -333,14 +333,38 @@ words, and sumo may make several passes over it. On GPU that is minutes; on CPU
 it can be the better part of an hour. Err smaller than that table suggests — a
 model that is better but takes twenty minutes is a model you stop using.
 
+**Parameter count stops predicting cost once a model is sparse.** A
+mixture-of-experts model activates a fraction of its weights per token, so it
+buys the knowledge of a large model at the compute of a small one — the table
+above simply does not apply to it. Measured on the iGPU machine below, same
+meeting, same three jobs, same 32k context:
+
+| Model | Weights | Three jobs | Free RAM after load |
+|---|---|---|---|
+| Gemma 4 E4B, 4-bit dense (7.5B) | 5.0 GB | **311.8s** | ~17 GB |
+| Qwen4-35B-A3B, 1-bit MoE (3B active) | 19.8 GB | **328.8s** | **2.5 GB** |
+
+Within 5% on time, and the 35B was clearly better: it recovered names the
+transcript had mangled, separated claims from facts, flagged an excerpt that was
+cut off mid-sentence, and said outright that the passages contained no
+recommendation instead of inventing one. The small model stated the same
+material flatly and passed the transcription errors through as fact.
+
+The cost is RAM, and it is the whole story: 2.5 GB free means nothing else runs,
+recording included. Pick the sparse model when you want quality on a transcript
+you already have, and the small dense one when sumo has to share the machine.
+
+**Reasoning models are a poor fit** regardless of size. They spend their token
+budget thinking before answering — one trivial question measured 1002 tokens and
+149s to produce two sentences — and sumo makes several passes over a meeting.
+If one exhausts its budget mid-thought, sumo says so rather than storing a blank
+summary ("spent its whole budget on reasoning").
+
 > ### Integrated GPUs: halve your expectations
 >
-> On an iGPU, "GPU memory" *is* system RAM, and the Vulkan backend generally
-> keeps a host **and** a device copy of the weights — so a model costs roughly
-> **twice its file size** in RAM, not once.
->
-> Measured on a Ryzen AI 7 350 / Radeon 860M with 27.8 GB, summarize +
-> translate + ask over a 5-minute meeting:
+> On an iGPU, "GPU memory" *is* system RAM, so a model competes with everything
+> else on the machine. Measured on a Ryzen AI 7 350 / Radeon 860M with 27.8 GB,
+> summarize + translate + ask over a 5-minute meeting, through LM Studio:
 >
 > | Model | On disk | RAM resident | Three jobs |
 > |---|---|---|---|
@@ -353,16 +377,69 @@ model that is better but takes twenty minutes is a model you stop using.
 > timestamps correctly; the larger one was simply more complete. Speed decided
 > it long before quality got a vote.
 >
+> **Roughly a third of that is KV cache you are not using.** LM Studio loads a
+> model at its advertised context — 131072 tokens for Gemma 4 E4B — and ignores
+> both `-c` and `--context-length` on `lms load`, where it does honour
+> `--parallel`. sumo never asks for more than 32k. Driving the same weights
+> through llama.cpp's own `llama-server` at the context sumo actually uses costs
+> **6.8 GB against LM Studio's 10.1 GB**, for a file of 5.0 GB:
+>
+> | How the same model is served | RAM (system committed) |
+> |---|---|
+> | `llama-server -c 4096` | **+6.27 GB** |
+> | `llama-server -c 32768` | **+6.79 GB** |
+> | LM Studio, its defaults (131072) | **+10.06 GB** |
+>
+> Note how little 4k → 32k costs: 0.5 GB. It is the jump to 128k that hurts.
+>
+> So the weights are loaded *once*, and there is no host-plus-device copy to
+> switch off: `--load-mode none`/`dio`, `--no-host` and
+> `GGML_VK_PREFER_HOST_MEMORY` all land within ±0.25 GB of each other. The lever
+> is the context, not the copy. Set it in LM Studio's per-model load settings —
+> the saved config is what overrides the CLI — or serve the model with
+> `llama-server` directly and point `SUMO_LOCAL_BASE_URL` at it.
+>
 > Keep the model unloaded between sessions — LM Studio's just-in-time loading
 > brings it back on the next request for a few seconds' penalty, which is a good
 > trade for ~10 GB.
 
+**Your launcher's engine version is a ceiling on what will load.** LM Studio
+bundles its own llama.cpp, and a model newer than that build fails hard rather
+than gracefully: `llama-server` crashes at ~96% of loading — the point where it
+starts reading tensor data — with `exitCode=3221226505`, and LM Studio reports
+only that the runtime "exited before becoming healthy". Two models hit this on
+runtime 2.86.0, for different reasons:
+
+| Model | Why 2.86.0 refused it |
+|---|---|
+| Bonsai-27B `Q1_0` | ggml tensor type 41, added upstream after that build |
+| Qwen4-35B-A3B | architecture `qwen4exp`, likewise newer |
+
+Both load fine on an upstream llama.cpp release (b13002), which also honours
+`-c` and lets you skip a vision projector you are not using — `--no-mmproj`
+saved 1.66 GB on Qwen4, which LM Studio loads unconditionally. So the fix is a
+newer engine, not a different model. Diagnose it by reading the GGUF's
+`general.file_type` and `general.architecture` rather than blaming drivers or
+VRAM; the tell is that it reproduces at *every* context size, so it is not a
+memory problem. `lms runtime get "llama.cpp:vulkan" --list` shows whether LM
+Studio has anything newer, `--channel beta` included.
+
+> **Windows 11 caveat:** llama.cpp ships its release binaries **unsigned**, so
+> with Smart App Control enforced they will not execute at all — the same block
+> that stops pip's `.exe` shims. LM Studio's runtime is signed, which makes it
+> the only option on such a machine, engine ceiling and all. Smart App Control
+> can only be turned *off*, never back on without reinstalling Windows, so that
+> is a deliberate decision rather than a workaround.
+
 **On NPUs.** llama.cpp — and so LM Studio and Ollama — has no NPU backend, so a
 Ryzen AI / Core Ultra NPU sits idle no matter what you load there. Reaching it
-needs a different runtime: AMD's Lemonade serves an OpenAI-compatible API backed
-by ONNX Runtime GenAI, so sumo talks to it with no code change, just a different
-`SUMO_LOCAL_BASE_URL`. The catch is that only models pre-converted to that
-runtime's format will run, which is a much shorter list than GGUF. Whisper is
+needs a different runtime. AMD's Lemonade serves an OpenAI-compatible API backed
+by ONNX Runtime GenAI, and FastFlowLM (`flm serve <model>`) targets XDNA/XDNA2
+directly — `flm validate` reports the NPU and driver it found. Either way sumo
+talks to them with no code change, just a different `SUMO_LOCAL_BASE_URL`. The
+catch is that only models pre-converted to that runtime's format will run, which
+is a much shorter list than GGUF, and FLM ships unsigned (see the Smart App
+Control note above). Whisper is
 unaffected either way: CTranslate2 targets CPU and CUDA only, so transcription
 stays on the CPU regardless of what accelerator you have.
 
