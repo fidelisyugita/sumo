@@ -156,17 +156,32 @@ class LocalBackend:
         return None
 
     def ready(self) -> bool:
-        return self.resolve_model() is not None
+        """Whether this server can actually answer right now.
+
+        A pinned SUMO_LOCAL_MODEL short-circuits resolve_model(), which never
+        touches the network - so without a probe a stopped server looks healthy
+        and nothing ever falls back to the next one.
+        """
+        if self.resolve_model() is None:
+            return False
+        if not self.configured_model:
+            return True  # resolve_model() reached the server to find that name
+        if not self.list_models():
+            self._probe_error = self._probe_error or "server not answering"
+            return False
+        return True
 
     def describe(self) -> dict[str, Any]:
-        model = self.resolve_model()
+        # ready() probes the server; resolve_model() alone would report a pinned
+        # model as present even when nothing is listening.
+        ok = self.ready()
         return {
             "provider": "local",
             "base_url": self.base_url,
-            "model": model,
+            "model": self.resolve_model(),
             "context_tokens": self.context_tokens,
-            "ready": model is not None,
-            "error": "" if model else (self._probe_error or "no model loaded"),
+            "ready": ok,
+            "error": "" if ok else (self._probe_error or "no model loaded"),
         }
 
     # -- completion
@@ -460,11 +475,11 @@ def get_backend(refresh: bool = False) -> Backend:
 
     provider = (settings.llm_provider or "auto").lower()
     if provider == "local":
-        _backend = LocalBackend()
+        _backend = _pick_local()
     elif provider == "anthropic":
         _backend = AnthropicBackend()
     else:
-        local = LocalBackend()
+        local = _pick_local()
         if local.ready():
             _backend = local
         else:
@@ -473,13 +488,38 @@ def get_backend(refresh: bool = False) -> Backend:
     return _backend
 
 
+def _local_candidates() -> list[LocalBackend]:
+    urls = settings.local_base_urls or [""]
+    models = settings.local_models
+    return [
+        LocalBackend(base_url=url, model=models[i] if i < len(models) else "")
+        for i, url in enumerate(urls)
+    ]
+
+
+def _pick_local() -> LocalBackend:
+    """First configured local server that is actually answering.
+
+    Falling back matters when the preferred runtime is an NPU server that is not
+    always running: the GPU one takes over instead of the whole thing failing.
+    """
+    candidates = _local_candidates()
+    for backend in candidates:
+        if backend.ready():
+            return backend
+    # None ready: return the preferred one so its error message is the one shown.
+    return candidates[0]
+
+
 def describe_all() -> dict[str, Any]:
-    local = LocalBackend().describe()
+    candidates = [b.describe() for b in _local_candidates()]
     remote = AnthropicBackend().describe()
     active = get_backend(refresh=True)
     return {
         "active": active.name,
         "provider_setting": settings.llm_provider or "auto",
-        "local": local,
+        # The first entry is the preferred server; the rest are fallbacks.
+        "local": candidates[0],
+        "local_candidates": candidates,
         "anthropic": remote,
     }

@@ -237,7 +237,7 @@ def summarize_meeting(meeting_id: int, force: bool = False) -> dict[str, Any]:
         },
     )
     markdown = llm.summary_markdown(data)
-    db.put_document(meeting_id, "summary", "source", markdown, data=data, model=settings.model)
+    db.put_document(meeting_id, "summary", "source", markdown, data=data, model=llm.backend_name())
     db.replace_action_items(meeting_id, data.get("action_items") or [])
 
     updates: dict[str, Any] = {}
@@ -276,7 +276,7 @@ def translate_meeting(meeting_id: int, target_lang: str, kind: str = "summary") 
         raise ValueError(f"Nothing to translate for {kind}")
 
     translated = llm.translate(text, target_lang, source_lang=meeting["language"])
-    db.put_document(meeting_id, kind, target_lang, translated, model=settings.model)
+    db.put_document(meeting_id, kind, target_lang, translated, model=llm.backend_name())
     return translated
 
 

@@ -482,14 +482,20 @@ def cmd_doctor(args) -> None:
     print(f"whisper         {settings.whisper_model} (device={settings.whisper_device})")
 
     backends = llm.describe_all()
-    local, remote = backends["local"], backends["anthropic"]
+    remote = backends["anthropic"]
     print(f"llm provider    {backends['provider_setting']} -> active: {backends['active']}")
-    if local["ready"]:
-        print(f"  local         {local['model']}  ({local['context_tokens']} token window)")
-        print(f"                at {local['base_url']}")
-    else:
-        print(f"  local         not available — {local['error']}")
-        print(f"                expected an OpenAI-compatible server at {local['base_url']}")
+    # Several local servers can be configured in preference order; show each,
+    # so a silent fallback to the second one is visible rather than puzzling.
+    candidates = backends.get("local_candidates") or [backends["local"]]
+    for i, local in enumerate(candidates):
+        label = "  local" if i == 0 else "  fallback"
+        mark = " *" if local["ready"] and backends["active"].endswith(str(local["model"])) else ""
+        if local["ready"]:
+            print(f"{label:15}{local['model']}  ({local['context_tokens']} token window){mark}")
+            print(f"                at {local['base_url']}")
+        else:
+            print(f"{label:15}not available — {local['error']}")
+            print(f"                expected an OpenAI-compatible server at {local['base_url']}")
     print(
         f"  anthropic     {remote['model']} — "
         + ("configured" if remote["ready"] else f"unavailable ({remote['error']})")

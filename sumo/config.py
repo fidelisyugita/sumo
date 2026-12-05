@@ -101,6 +101,25 @@ class Settings:
     embed_model: str = os.environ.get("SUMO_EMBED_MODEL") or ""
 
     @property
+    def local_base_urls(self) -> list[str]:
+        """Local servers to try, in order of preference.
+
+        Comma-separated, so an NPU runtime can be preferred over a GPU one
+        without having to edit .env whenever the first is not running.
+        """
+        return [u.strip().rstrip("/") for u in self.local_base_url.split(",") if u.strip()]
+
+    @property
+    def local_models(self) -> list[str]:
+        """Model pinned per server, positionally. Blank means 'whatever is loaded'.
+
+        The same model has different names on different runtimes
+        (``gemma4-it:e4b`` on FastFlowLM, ``google/gemma-4-e4b`` on LM Studio),
+        so one name cannot serve both.
+        """
+        return [m.strip() for m in self.local_model.split(",")]
+
+    @property
     def db_path(self) -> Path:
         return self.home / "sumo.db"
 
