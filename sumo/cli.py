@@ -108,11 +108,39 @@ def cmd_record(args) -> None:
         print(f"\nRun 'sumo summarize {session.uid}' when you want notes.")
 
 
+def _start_npu() -> None:
+    """Bring up the NPU runtime, if one is configured, before serving.
+
+    Reported rather than enforced: sumo falls back to the next local server, so
+    a missing NPU should cost you speed, not a working daemon.
+    """
+    from . import flm
+
+    if not settings.flm_model:
+        return
+    result = flm.autostart()
+    if sys.stdout is None:
+        return
+    if result.get("started"):
+        print(f"NPU runtime started: {settings.flm_model} on {settings.flm_base_url}")
+    elif result.get("reason") != "already running":
+        print(f"NPU runtime not started ({result.get('reason')}); using the next local backend.")
+
+
+def _stop_npu() -> None:
+    """Release the NPU runtime, but only the one sumo started itself."""
+    from . import flm
+
+    if flm.stop_if_ours():
+        print(f"NPU runtime stopped ({settings.flm_model}).")
+
+
 def cmd_serve(args) -> None:
     from .server import serve
 
     host = args.host or settings.host
     port = args.port or settings.port
+    _start_npu()
     print(f"sumo is running at http://{host}:{port}")
     if settings.auto_record:
         print("Auto-record is ON: recording will start when a meeting window appears.")
@@ -156,6 +184,7 @@ def cmd_app(args) -> None:
             time.sleep(0.5)
 
     threading.Thread(target=_open_when_ready, daemon=True).start()
+    _start_npu()
     if sys.stdout is not None:
         print(f"sumo is running at {base_url}")
     serve()
@@ -173,6 +202,9 @@ def cmd_stop(args) -> None:
     base_url = settings.base_url
     if not _daemon_is_up(base_url):
         print(f"sumo is not running (nothing is listening at {base_url}).")
+        # The daemon can be gone while the NPU runtime it started is still
+        # holding a model in memory; stopping sumo should still release it.
+        _stop_npu()
         return
 
     try:
@@ -204,6 +236,7 @@ def cmd_stop(args) -> None:
 
     for _ in range(120):
         if not _daemon_is_up(base_url, timeout=0.5):
+            _stop_npu()
             print("sumo stopped.")
             return
         time.sleep(0.5)

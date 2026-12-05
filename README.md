@@ -266,8 +266,11 @@ Everything lives in `.env` (see `.env.example`). The ones that matter:
 | Setting | Default | Notes |
 |---|---|---|
 | `SUMO_LLM_PROVIDER` | `auto` | `auto`, `local`, or `anthropic` |
-| `SUMO_LOCAL_BASE_URL` | `http://127.0.0.1:1234/v1` | LM Studio; Ollama is `:11434/v1` |
-| `SUMO_LOCAL_MODEL` | whatever is loaded | Pin it — blank picks the first model the server lists |
+| `SUMO_LOCAL_BASE_URL` | `http://127.0.0.1:1234/v1` | LM Studio; Ollama is `:11434/v1`. Comma-separate several to set a preference order |
+| `SUMO_LOCAL_MODEL` | whatever is loaded | Pin it — blank picks the first model the server lists. One per URL, positionally |
+| `SUMO_FLM_MODEL` | — | Start FastFlowLM on the NPU with the daemon, e.g. `gemma4-it:e4b`. Blank = never start it |
+| `SUMO_FLM_PORT` | `11435` | Port sumo serves FLM on |
+| `SUMO_FLM_EXE` | found on PATH | Full path to `flm.exe` if it is not on PATH |
 | `SUMO_LOCAL_CONTEXT` | `0` (ask the server) | Pin it too; an unloaded model under-reports its window |
 | `SUMO_LOCAL_CONTEXT_CAP` | `32768` | Ceiling on the window sumo will fill |
 | `ANTHROPIC_API_KEY` | — | Only needed for the `anthropic` provider |
@@ -483,14 +486,25 @@ comfortably overlap. Three things to know before relying on it:
   produced a full summary on one run and a stub on the next, and occasionally
   returns JSON that fails to parse. Prefer the largest model that fits.
 
-Two FLM quirks cost an hour here. It resolves its home directory from the
-process token, which outside an interactive session becomes
-`C:\WINDOWS\system32\config\systemprofile\.flm` and fails with "Access is
-denied" — set `FLM_MODEL_PATH` to the **parent** (`%USERPROFILE%\.flm`), since
-`model_path` in its `model_list.json` is the relative string `models`. And its
-tags are `name:size` (`qwen3.5:4b`), not the directory names under
-`models\`. A truncated download also fails silently and generates pure
-punctuation; `flm pull <tag> --force` re-downloads and verifies the hash.
+Set `SUMO_FLM_MODEL` and sumo starts FLM with the daemon and stops it again on
+`sumo stop` — but only ever a server it started itself, never one you launched.
+Without that the NPU is simply idle after a reboot, because a local server that
+is not running looks exactly like one that does not exist, and sumo falls
+through to the next backend without comment.
+
+Three FLM quirks cost an hour here:
+
+- **`FLM_MODEL_PATH` decides where it looks for models**, and a wrong value —
+  a stale one pointing at `C:\WINDOWS\system32\config\systemprofile\.flm` — makes
+  it exit 1 with "Access is denied" before serving anything. sumo sets it
+  explicitly rather than inheriting it. Note it is the **parent** of `models\`,
+  because `model_path` in FLM's own `model_list.json` is the relative string
+  `models`.
+- **Tags are `name:size`** (`qwen3.5:4b`), not the directory names under
+  `models\`.
+- **A truncated download fails silently** and generates pure punctuation —
+  `model.q4nx` was 38 MB of an expected 4 GB and the NPU dutifully ran it.
+  `flm pull <tag> --force` re-downloads and verifies the hash.
 
 Transcription is unaffected by any of this: CTranslate2 targets CPU and CUDA
 only, so `faster-whisper` stays on the CPU regardless of what accelerator you

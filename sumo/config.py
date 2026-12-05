@@ -77,6 +77,13 @@ class Settings:
     local_context_cap: int = _int("SUMO_LOCAL_CONTEXT_CAP", 32768)
     local_timeout: float = _float("SUMO_LOCAL_TIMEOUT", 600.0)
 
+    # FastFlowLM, the NPU runtime. Set SUMO_FLM_MODEL to have sumo start it with
+    # the daemon; leave it blank and sumo only ever talks to servers you start.
+    flm_model: str = os.environ.get("SUMO_FLM_MODEL") or ""
+    flm_exe: str = os.environ.get("SUMO_FLM_EXE") or ""  # blank = find it on PATH
+    flm_port: int = _int("SUMO_FLM_PORT", 11435)
+    flm_home: str = os.environ.get("SUMO_FLM_HOME") or str(Path.home() / ".flm")
+
     # Whisper
     whisper_model: str = os.environ.get("SUMO_WHISPER_MODEL") or "small"
     whisper_device: str = os.environ.get("SUMO_WHISPER_DEVICE") or "auto"
@@ -99,6 +106,10 @@ class Settings:
 
     # Embeddings (optional; search degrades to keyword-only without it)
     embed_model: str = os.environ.get("SUMO_EMBED_MODEL") or ""
+
+    @property
+    def flm_base_url(self) -> str:
+        return f"http://127.0.0.1:{self.flm_port}/v1"
 
     @property
     def local_base_urls(self) -> list[str]:
