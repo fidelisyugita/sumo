@@ -161,6 +161,21 @@ def _summary_payload(meeting_id: int, lang: str = "source") -> dict[str, Any]:
 # --------------------------------------------------------------------------- routes
 
 
+@app.get("/api/ping")
+def ping() -> dict[str, Any]:
+    """Is the daemon alive? Nothing else.
+
+    Liveness checks used to call /api/status, which probes every LLM backend
+    and can take tens of seconds. A 1.5s check against it reported a busy
+    daemon as a dead one, so `sumo stop` refused to stop a daemon that was
+    running and `sumo app` would try to bind a port already in use. This
+    route touches nothing slow and answers immediately. The recording flag
+    rides along because it is an in-memory read, and `sumo stop` needs it to
+    know whether shutting down would cut a recording short.
+    """
+    return {"ok": True, "recording": bool(pipeline.recorder.status().get("recording"))}
+
+
 @app.get("/api/status")
 def status() -> dict[str, Any]:
     if watcher is not None:
@@ -168,12 +183,15 @@ def status() -> dict[str, Any]:
     else:
         signal = detect.detect()
         detected = signal.as_dict() if signal else None
+    # One cached sweep, not two live ones: describe_all() and available()
+    # each re-probed every backend, and this route is polled every few seconds.
+    backends = llm.status_snapshot()
     return {
         "recording": pipeline.recorder.status(),
         "detected": detected,
         "auto_record": settings.auto_record,
-        "llm": llm.describe_all(),
-        "claude": {"available": llm.available(), "model": llm.backend_name()},
+        "llm": backends,
+        "claude": {"available": backends["available"], "model": backends["active"]},
         "whisper": {"model": settings.whisper_model, "device": settings.whisper_device},
         "home": str(settings.home),
     }

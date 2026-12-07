@@ -21,6 +21,8 @@ from .llm_backends import (  # noqa: F401  (re-exported for callers)
     LLMUnavailable,
     describe_all,
     get_backend,
+    invalidate_snapshot,
+    status_snapshot,
 )
 
 
@@ -76,6 +78,7 @@ def wake() -> Iterator[None]:
         try:
             if flm.ensure_up().get("started"):
                 get_backend(refresh=True)  # the cached pick predates this server
+                invalidate_snapshot()  # and so does what the status page shows
         except Exception:
             pass
         yield
