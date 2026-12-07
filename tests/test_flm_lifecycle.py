@@ -103,6 +103,28 @@ def test_status_page_does_not_wake_the_npu(npu, monkeypatch):
     assert started == []
 
 
+def test_every_entry_point_wakes_the_runtime(npu, monkeypatch):
+    """summarize/translate/ask must each *enter* wake(), not merely call it.
+
+    wake() is a @contextmanager, so a bare `wake()` builds the manager and drops
+    it on the floor - the body never runs and the NPU never starts. It reads
+    exactly like the working `with wake():` two functions below it and fails
+    silently: summaries came back 503 "could not reach the local model" while
+    translate and ask, which do use `with`, worked fine.
+    """
+    monkeypatch.setattr(llm, "max_input_chars", lambda: 100_000)
+    monkeypatch.setattr(llm, "_complete", lambda **kw: '{"title": "t"}')
+
+    for name, call in (
+        ("summarize", lambda: llm.summarize("a transcript")),
+        ("translate", lambda: llm.translate("hello", "fr")),
+        ("ask", lambda: llm.ask("why?", "an excerpt")),
+    ):
+        npu["started"] = 0
+        call()
+        assert npu["started"] == 1, f"llm.{name}() did not start the NPU runtime"
+
+
 def test_status_snapshot_is_actually_reused(monkeypatch):
     """A slow sweep must still produce a cache that gets read.
 
