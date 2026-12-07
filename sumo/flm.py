@@ -1,4 +1,4 @@
-"""Start FastFlowLM alongside the daemon, so the NPU is there by default.
+"""Start FastFlowLM when the NPU is wanted, and stop it when it is not.
 
 sumo talks to FLM as an ordinary OpenAI-compatible server; nothing here is
 required for that. What this module does is spare you starting it by hand,
@@ -6,25 +6,44 @@ because a local server that is not running is indistinguishable from one that
 does not exist - sumo would quietly fall back to the next backend and the NPU
 would sit idle.
 
+The reason it is lazy rather than always-on: serving costs ~9 GB of RAM for the
+whole time, idle or not. That is the weights, not the KV cache, so there is
+nothing to tune - measured here, `-c 4096` saved 600 MB against `-c 32768` and
+nothing else moved. Idle CPU, by contrast, is already nil: 0.03 CPU-seconds
+over 30 idle seconds. So the only lever that exists is whether the process is
+running at all, and `ensure_up` + the idle reaper make that follow demand
+instead of uptime. Waking it costs ~22s, paid once per idle period rather than
+once per request.
+
 Only ever starts a server sumo is configured to use, and only stops one it
 started itself.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Iterator
 
 from .config import settings
 
 PID_FILE = "flm.pid"
+
+# Guards starting and stopping, so two concurrent requests wake one server
+# between them rather than racing to launch two.
+_lock = threading.RLock()
+_last_use = 0.0
+_in_flight = 0
+_reaper: threading.Thread | None = None
 
 
 def _exe() -> Path | None:
@@ -127,3 +146,92 @@ def stop_if_ours() -> bool:
         stopped = False
     path.unlink(missing_ok=True)
     return stopped
+
+
+# --------------------------------------------------------------------------- on demand
+
+
+def note_use() -> None:
+    """Record that something wanted the NPU just now."""
+    global _last_use
+    _last_use = time.monotonic()
+
+
+@contextlib.contextmanager
+def active() -> Iterator[None]:
+    """Hold the runtime open for the length of one request.
+
+    The idle timer alone is not enough: a single long summary can run past it
+    with no new call to refresh the clock, and being killed mid-answer is a
+    worse failure than holding the RAM a few minutes longer.
+    """
+    global _in_flight
+    with _lock:
+        _in_flight += 1
+        note_use()
+    try:
+        yield
+    finally:
+        with _lock:
+            _in_flight -= 1
+            note_use()
+
+
+def ensure_up(wait_s: float = 90.0) -> dict:
+    """Start FLM because something needs a model now, and arm the idle timer.
+
+    Idempotent and serialized: concurrent callers wait for one start rather than
+    launching a second server onto the same port.
+    """
+    with _lock:
+        note_use()
+        if not settings.flm_model:
+            return {"started": False, "reason": "SUMO_FLM_MODEL not set"}
+        result = autostart(wait_s=wait_s)
+        if result.get("started"):
+            _arm_reaper()
+        return result
+
+
+def _arm_reaper() -> None:
+    """Run one idle timer at a time, and only while there is something to stop."""
+    global _reaper
+    if settings.flm_idle_s <= 0:
+        return
+    if _reaper is not None and _reaper.is_alive():
+        return
+    _reaper = threading.Thread(target=_reap_when_idle, name="flm-idle", daemon=True)
+    _reaper.start()
+
+
+def _reap_when_idle() -> None:
+    idle = settings.flm_idle_s
+    tick = min(30.0, max(1.0, idle / 4))
+    while True:
+        time.sleep(tick)
+        with _lock:
+            if _in_flight:
+                continue
+            if time.monotonic() - _last_use < idle:
+                continue
+            stop_if_ours()
+            return
+
+
+def status() -> dict:
+    """What the NPU runtime is doing, for `sumo status` and the web UI."""
+    if not settings.flm_model:
+        return {"configured": False}
+    up = is_up(timeout=1.0)
+    idle_for = time.monotonic() - _last_use if _last_use else None
+    return {
+        "configured": True,
+        "model": settings.flm_model,
+        "base_url": settings.flm_base_url,
+        "running": up,
+        "ours": (settings.home / PID_FILE).exists(),
+        "mode": "eager" if settings.flm_eager else "on demand",
+        "idle_timeout_s": settings.flm_idle_s,
+        "idle_for_s": round(idle_for, 1) if idle_for is not None else None,
+        "in_flight": _in_flight,
+    }

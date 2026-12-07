@@ -271,6 +271,8 @@ Everything lives in `.env` (see `.env.example`). The ones that matter:
 | `SUMO_FLM_MODEL` | — | Start FastFlowLM on the NPU with the daemon, e.g. `gemma4-it:e4b`. Blank = never start it |
 | `SUMO_FLM_PORT` | `11435` | Port sumo serves FLM on |
 | `SUMO_FLM_EXE` | found on PATH | Full path to `flm.exe` if it is not on PATH |
+| `SUMO_FLM_IDLE_S` | `600` | Stop the NPU runtime after this long with nothing using it (`0` = never) |
+| `SUMO_FLM_EAGER` | `0` | Start the NPU runtime with the daemon rather than on first use |
 | `SUMO_LOCAL_CONTEXT` | `0` (ask the server) | Pin it too; an unloaded model under-reports its window |
 | `SUMO_LOCAL_CONTEXT_CAP` | `32768` | Ceiling on the window sumo will fill |
 | `ANTHROPIC_API_KEY` | — | Only needed for the `anthropic` provider |
@@ -486,11 +488,40 @@ comfortably overlap. Three things to know before relying on it:
   produced a full summary on one run and a stub on the next, and occasionally
   returns JSON that fails to parse. Prefer the largest model that fits.
 
-Set `SUMO_FLM_MODEL` and sumo starts FLM with the daemon and stops it again on
-`sumo stop` — but only ever a server it started itself, never one you launched.
-Without that the NPU is simply idle after a reboot, because a local server that
-is not running looks exactly like one that does not exist, and sumo falls
-through to the next backend without comment.
+**Serving costs RAM the whole time, not just while answering.** Measured here
+with `gemma4-it:e4b`:
+
+| | |
+|---|---|
+| RAM while serving, idle or busy | **9.6 GB** |
+| ...at `-c 4096` instead of `-c 32768` | 9.0 GB - the weights, not the KV cache |
+| CPU while idle | 0.03 CPU-seconds per 30s, about 0.1% of one core |
+| Cold start to first answer | ~22s |
+
+So there is nothing to tune: context length moves it by 6%, and idle CPU is
+already nil. The only lever that exists is whether the process runs at all.
+
+Which is why **`SUMO_FLM_MODEL` makes FLM on-demand rather than always-on**: the
+first summary, translation or question starts it, and `SUMO_FLM_IDLE_S` seconds
+after the last one finishes (default 600) sumo stops it again and the 9 GB comes
+back. A burst of work pays the ~22s wake once, not once per request, and a
+daemon left up all day holds nothing while you are not using it. Requests in
+flight hold the runtime open however long they run, so a long summary is never
+reaped mid-answer.
+
+`sumo stop` also stops it - but only ever a server sumo started itself, never
+one you launched. Nothing starts it just to *look* at sumo: `sumo doctor`, the
+status page and the web UI report a stopped runtime as stopped rather than
+waking it.
+
+| Setting | Default | |
+|---|---|---|
+| `SUMO_FLM_IDLE_S` | `600` | Stop the runtime after this many idle seconds. `0` keeps it up until the daemon stops. |
+| `SUMO_FLM_EAGER` | `0` | `1` starts it with the daemon instead: 9 GB held all day, no wake to wait for. |
+
+Without any of this the NPU is simply idle after a reboot, because a local
+server that is not running looks exactly like one that does not exist, and sumo
+falls through to the next backend without comment.
 
 Three FLM quirks cost an hour here:
 

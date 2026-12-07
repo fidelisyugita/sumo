@@ -77,12 +77,21 @@ class Settings:
     local_context_cap: int = _int("SUMO_LOCAL_CONTEXT_CAP", 32768)
     local_timeout: float = _float("SUMO_LOCAL_TIMEOUT", 600.0)
 
-    # FastFlowLM, the NPU runtime. Set SUMO_FLM_MODEL to have sumo start it with
-    # the daemon; leave it blank and sumo only ever talks to servers you start.
+    # FastFlowLM, the NPU runtime. Set SUMO_FLM_MODEL and sumo starts it the
+    # first time something actually needs a model; leave it blank and sumo only
+    # ever talks to servers you start.
     flm_model: str = os.environ.get("SUMO_FLM_MODEL") or ""
     flm_exe: str = os.environ.get("SUMO_FLM_EXE") or ""  # blank = find it on PATH
     flm_port: int = _int("SUMO_FLM_PORT", 11435)
     flm_home: str = os.environ.get("SUMO_FLM_HOME") or str(Path.home() / ".flm")
+    # Serving costs ~9 GB of RAM whether or not a request is in flight, because
+    # that is the weights and not the KV cache - context length barely moves it.
+    # So stop it again once nothing has needed it for this long. 0 disables the
+    # timer and leaves it up until the daemon stops.
+    flm_idle_s: float = _float("SUMO_FLM_IDLE_S", 600.0)
+    # Start it with the daemon instead of on first use: trades ~9 GB held all
+    # day for never waiting ~20s at the start of a summary.
+    flm_eager: bool = _bool("SUMO_FLM_EAGER", False)
 
     # Whisper
     whisper_model: str = os.environ.get("SUMO_WHISPER_MODEL") or "small"

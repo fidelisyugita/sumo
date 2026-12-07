@@ -22,3 +22,4 @@ os.environ.setdefault("SUMO_HOME", tempfile.mkdtemp(prefix="sumo-test-"))
 os.environ["SUMO_LOCAL_MODEL"] = ""  # discover the stub server's model
 os.environ["SUMO_LOCAL_CONTEXT"] = "0"  # adopt the window the stub reports
 os.environ["SUMO_LLM_PROVIDER"] = "auto"
+os.environ["SUMO_FLM_MODEL"] = ""  # never try to start a real NPU runtime

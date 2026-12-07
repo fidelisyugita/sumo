@@ -109,7 +109,13 @@ def cmd_record(args) -> None:
 
 
 def _start_npu() -> None:
-    """Bring up the NPU runtime, if one is configured, before serving.
+    """Bring up the NPU runtime before serving - only if asked to.
+
+    By default sumo does not, because serving costs ~9 GB of RAM from the moment
+    it starts until the moment it stops, and a daemon is up all day while the
+    model is wanted for minutes of it. The first summary starts it instead, and
+    the idle timer stops it again. Set SUMO_FLM_EAGER=1 to pay the RAM all day
+    and never wait for the wake.
 
     Reported rather than enforced: sumo falls back to the next local server, so
     a missing NPU should cost you speed, not a working daemon.
@@ -117,6 +123,13 @@ def _start_npu() -> None:
     from . import flm
 
     if not settings.flm_model:
+        return
+    if not settings.flm_eager:
+        if sys.stdout is not None:
+            print(
+                f"NPU runtime on demand: {settings.flm_model} starts with the first "
+                f"summary and stops after {settings.flm_idle_s:.0f}s idle."
+            )
         return
     result = flm.autostart()
     if sys.stdout is None:
@@ -533,8 +546,24 @@ def cmd_doctor(args) -> None:
         f"  anthropic     {remote['model']} — "
         + ("configured" if remote["ready"] else f"unavailable ({remote['error']})")
     )
+    from . import flm
+
+    npu = flm.status()
+    if npu.get("configured"):
+        where = "running" if npu["running"] else "stopped"
+        if npu["running"] and not npu["ours"]:
+            where += " (yours, sumo will not stop it)"
+        print(f"npu runtime     {npu['model']} — {where}, {npu['mode']}")
+        if npu["mode"] == "on demand" and npu["idle_timeout_s"] > 0:
+            print(f"                stops after {npu['idle_timeout_s']:.0f}s idle; ~9 GB while up")
+    # A stopped on-demand runtime is not a missing backend: the first summary
+    # starts it. Saying "off" there would send you looking for a fault that is
+    # the design.
     if not llm.available():
-        print("  ! summaries, translation and Q&A are off until one of these works")
+        if npu.get("configured") and not npu["running"]:
+            print("  summaries, translation and Q&A will start the NPU runtime on first use")
+        else:
+            print("  ! summaries, translation and Q&A are off until one of these works")
 
     try:
         devices = audio.list_devices()

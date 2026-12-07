@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Iterable, Sequence
+from contextlib import contextmanager
+from typing import Any, Iterable, Iterator, Sequence
 
 from .config import settings
 from .llm_backends import (  # noqa: F401  (re-exported for callers)
@@ -46,6 +47,40 @@ def max_input_chars() -> int:
         return 12_000
 
 
+@contextmanager
+def wake() -> Iterator[None]:
+    """Hold the NPU runtime up for one whole job.
+
+    Wraps the three entry points rather than sitting inside _complete, because
+    the splitting decisions are made first and they read max_input_chars() off
+    whichever backend is answering - start the NPU after that and the transcript
+    has already been cut to the fallback's window.
+
+    It is a context manager and not a plain call because the idle timer would
+    otherwise start running during the setup that follows: re-probing the
+    backends takes seconds, and a job that waited twenty of them for a wake
+    should not find the runtime reaped before its first request. Held from here
+    to the end of the job, the timer can only fire when nothing is using it.
+
+    Deliberately not called from available(), describe_all() or anything else
+    the status page touches: looking at sumo should not cost 9 GB and twenty
+    seconds. Failure is silent by design - the NPU is a speed-up, and when it
+    will not start the next local server answers instead.
+    """
+    from . import flm
+
+    if not settings.flm_model:
+        yield
+        return
+    with flm.active():
+        try:
+            if flm.ensure_up().get("started"):
+                get_backend(refresh=True)  # the cached pick predates this server
+        except Exception:
+            pass
+        yield
+
+
 def _complete(
     *,
     system: str,
@@ -54,13 +89,16 @@ def _complete(
     json_schema: dict | None = None,
     cache: bool = True,
 ) -> str:
-    return get_backend().complete(
-        system=system,
-        messages=messages,
-        max_tokens=max_tokens,
-        json_schema=json_schema,
-        cache=cache,
-    )
+    from . import flm
+
+    with flm.active():
+        return get_backend().complete(
+            system=system,
+            messages=messages,
+            max_tokens=max_tokens,
+            json_schema=json_schema,
+            cache=cache,
+        )
 
 
 def _json_response(text: str) -> dict:
@@ -140,6 +178,7 @@ Rules:
 
 def summarize(transcript: str, meta: dict | None = None) -> dict:
     """Return a structured summary of a transcript."""
+    wake()
     header = ""
     if meta:
         bits = [f"{k}: {v}" for k, v in meta.items() if v]
@@ -272,31 +311,32 @@ TRANSLATE_SYSTEM = """You translate meeting material.
 
 def translate(text: str, target_lang: str, source_lang: str | None = None) -> str:
     """Translate text into target_lang, preserving structure."""
-    chunks = _split_for_translation(text, limit=min(12000, max(2000, max_input_chars() // 2)))
-    out = []
-    for i, chunk in enumerate(chunks, 1):
-        context = (
-            f"This is part {i} of {len(chunks)} of a longer document; "
-            "translate it on its own and keep formatting identical.\n\n"
-            if len(chunks) > 1
-            else ""
-        )
-        source = f"Source language: {source_lang}. " if source_lang else ""
-        text = _complete(
-            system=TRANSLATE_SYSTEM,
-            messages=[
-                {
-                    "role": "user",
-                    "content": (
-                        f"{source}Target language: {target_lang}.\n\n{context}"
-                        f"Material to translate:\n\n{chunk}"
-                    ),
-                }
-            ],
-            max_tokens=32000,
-            cache=False,
-        )
-        out.append(text)
+    with wake():
+        chunks = _split_for_translation(text, limit=min(12000, max(2000, max_input_chars() // 2)))
+        out = []
+        for i, chunk in enumerate(chunks, 1):
+            context = (
+                f"This is part {i} of {len(chunks)} of a longer document; "
+                "translate it on its own and keep formatting identical.\n\n"
+                if len(chunks) > 1
+                else ""
+            )
+            source = f"Source language: {source_lang}. " if source_lang else ""
+            text = _complete(
+                system=TRANSLATE_SYSTEM,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": (
+                            f"{source}Target language: {target_lang}.\n\n{context}"
+                            f"Material to translate:\n\n{chunk}"
+                        ),
+                    }
+                ],
+                max_tokens=32000,
+                cache=False,
+            )
+            out.append(text)
     return "\n\n".join(out) if len(out) > 1 else (out[0] if out else "")
 
 
@@ -341,16 +381,17 @@ Rules:
 
 def ask(question: str, excerpts: str, history: Iterable[dict] | None = None) -> str:
     """Answer a question from retrieved transcript excerpts."""
-    messages: list[dict] = []
-    for turn in history or []:
-        role = turn.get("role")
-        content = turn.get("content")
-        if role in {"user", "assistant"} and content:
-            messages.append({"role": role, "content": content})
-    messages.append(
-        {
-            "role": "user",
-            "content": f"Excerpts from my meetings:\n\n{excerpts}\n\n---\n\nQuestion: {question}",
-        }
-    )
-    return _complete(system=ASK_SYSTEM, messages=messages, max_tokens=16000)
+    with wake():
+        messages: list[dict] = []
+        for turn in history or []:
+            role = turn.get("role")
+            content = turn.get("content")
+            if role in {"user", "assistant"} and content:
+                messages.append({"role": role, "content": content})
+        messages.append(
+            {
+                "role": "user",
+                "content": f"Excerpts from my meetings:\n\n{excerpts}\n\n---\n\nQuestion: {question}",
+            }
+        )
+        return _complete(system=ASK_SYSTEM, messages=messages, max_tokens=16000)
