@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Protocol
@@ -523,3 +525,69 @@ def describe_all() -> dict[str, Any]:
         "local_candidates": candidates,
         "anthropic": remote,
     }
+
+
+_snapshot: tuple[float, dict[str, Any]] | None = None
+_refreshing = threading.Lock()
+
+
+def status_snapshot(max_age: float = 30.0) -> dict[str, Any]:
+    """describe_all() for pollers, with a short memory.
+
+    The web UI polls /api/status every few seconds, and every call used to
+    re-probe every configured backend from scratch. A refused loopback
+    connection costs ~2s on Windows and the sweep makes four of them, so the
+    endpoint took ~20s - long enough that callers with ordinary timeouts gave
+    up and concluded the daemon was dead, which left the page unable to tell
+    whether a recording was running.
+
+    Backends do not come and go second by second, so a few seconds of
+    staleness costs nothing. Work that actually needs a model still goes
+    through get_backend() and probes for real.
+    """
+    cached = _snapshot
+    if cached is not None and time.monotonic() - cached[0] < max_age:
+        return cached[1]
+    if cached is not None:
+        # Expired, but a 20s wait is worse than a 20s-old answer. Hand back
+        # what we have and let one background sweep catch it up, so only the
+        # very first caller of all ever blocks.
+        _refresh_in_background()
+        return cached[1]
+    return _sweep()
+
+
+def _sweep() -> dict[str, Any]:
+    global _snapshot
+    data = describe_all()
+    data["available"] = bool(
+        data["anthropic"].get("ready")
+        or any(c.get("ready") for c in data["local_candidates"])
+    )
+    # Stamped on completion, not on entry: the sweep itself can take ~20s, so
+    # a start-time stamp would leave every snapshot born older than its own
+    # TTL and the cache would never once be read.
+    _snapshot = (time.monotonic(), data)
+    return data
+
+
+def _refresh_in_background() -> None:
+    """One sweep at a time; extra pollers just keep reading the stale value."""
+    if not _refreshing.acquire(blocking=False):
+        return
+
+    def run() -> None:
+        try:
+            _sweep()
+        except Exception:
+            pass
+        finally:
+            _refreshing.release()
+
+    threading.Thread(target=run, name="llm-probe", daemon=True).start()
+
+
+def invalidate_snapshot() -> None:
+    """Drop the cached sweep, so a backend that just came up shows at once."""
+    global _snapshot
+    _snapshot = None

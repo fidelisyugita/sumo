@@ -7,6 +7,7 @@ that it is stopped again once no job does.
 
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -100,3 +101,89 @@ def test_status_page_does_not_wake_the_npu(npu, monkeypatch):
     llm.available()
     llm.backend_name()
     assert started == []
+
+
+def test_every_entry_point_wakes_the_runtime(npu, monkeypatch):
+    """summarize/translate/ask must each *enter* wake(), not merely call it.
+
+    wake() is a @contextmanager, so a bare `wake()` builds the manager and drops
+    it on the floor - the body never runs and the NPU never starts. It reads
+    exactly like the working `with wake():` two functions below it and fails
+    silently: summaries came back 503 "could not reach the local model" while
+    translate and ask, which do use `with`, worked fine.
+    """
+    monkeypatch.setattr(llm, "max_input_chars", lambda: 100_000)
+    monkeypatch.setattr(llm, "_complete", lambda **kw: '{"title": "t"}')
+
+    for name, call in (
+        ("summarize", lambda: llm.summarize("a transcript")),
+        ("translate", lambda: llm.translate("hello", "fr")),
+        ("ask", lambda: llm.ask("why?", "an excerpt")),
+    ):
+        npu["started"] = 0
+        call()
+        assert npu["started"] == 1, f"llm.{name}() did not start the NPU runtime"
+
+
+def test_status_snapshot_is_actually_reused(monkeypatch):
+    """A slow sweep must still produce a cache that gets read.
+
+    Probing a loopback port that refuses costs ~2s here, and a full sweep makes
+    enough of them to take ~20s. Stamping the snapshot with the time the sweep
+    *started* made every entry older than its own TTL the moment it was stored,
+    so /api/status re-probed on every poll and stayed slow despite the cache.
+    """
+    from sumo import llm_backends
+
+    sweeps = []
+    clock = [1000.0]
+
+    def slow_sweep():
+        sweeps.append(1)
+        clock[0] += 20.0  # the sweep itself burns most of the TTL
+        return {"active": "x", "local": {}, "local_candidates": [{"ready": False}],
+                "anthropic": {"ready": False}, "provider_setting": "auto"}
+
+    monkeypatch.setattr(llm_backends.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(llm_backends, "describe_all", slow_sweep)
+    llm_backends.invalidate_snapshot()
+    try:
+        llm_backends.status_snapshot(max_age=30.0)
+        llm_backends.status_snapshot(max_age=30.0)
+        assert sweeps == [1], "the snapshot was stale on arrival and never reused"
+
+        clock[0] += 31.0
+        llm_backends.status_snapshot(max_age=30.0)
+        assert _wait_for(lambda: len(sweeps) == 2), "an expired snapshot was never refreshed"
+    finally:
+        llm_backends.invalidate_snapshot()
+
+
+def test_expired_snapshot_answers_without_waiting(monkeypatch):
+    """An expired entry is served stale; only the first caller of all blocks."""
+    from sumo import llm_backends
+
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocking_sweep():
+        started.set()
+        release.wait(5.0)
+        return {"active": "x", "local": {}, "local_candidates": [{"ready": False}],
+                "anthropic": {"ready": False}, "provider_setting": "auto"}
+
+    monkeypatch.setattr(llm_backends, "describe_all", blocking_sweep)
+    llm_backends.invalidate_snapshot()
+    try:
+        release.set()
+        llm_backends.status_snapshot(max_age=0.0)  # prime it
+        release.clear()
+        started.clear()
+
+        began = time.monotonic()
+        llm_backends.status_snapshot(max_age=0.0)  # always expired
+        assert time.monotonic() - began < 1.0, "a stale answer waited on the refresh"
+        assert started.wait(2.0), "no background refresh was kicked off"
+    finally:
+        release.set()
+        llm_backends.invalidate_snapshot()

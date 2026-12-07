@@ -241,7 +241,11 @@ def summarize_meeting(meeting_id: int, force: bool = False) -> dict[str, Any]:
     db.replace_action_items(meeting_id, data.get("action_items") or [])
 
     updates: dict[str, Any] = {}
-    if data.get("language"):
+    # Only fill a language nothing has decided yet. Whisper tags every segment as
+    # it transcribes and finalization takes the dominant one across all of them;
+    # the model sees one condensed transcript and guesses from that, which on a
+    # 694-segment English meeting came back "pt". The detector is the better source.
+    if data.get("language") and not meeting["language"]:
         updates["language"] = data["language"]
     # Replace a placeholder title with the one Claude derived from the content.
     if data.get("title") and meeting["title"] in {"Meeting", "", None}:
@@ -349,7 +353,11 @@ def import_audio(path: Path, title: str | None = None, speaker: str | None = Non
             )
     db.add_segments(meeting_id, rows)
     db.finish_meeting(meeting_id, audio.size / 16000.0, status="processing")
-    post_process(meeting_id, summarize=llm.available())
+    # Not gated on llm.available(): that probes without waking anything, and an
+    # on-demand NPU is idle almost all the time, so the gate would skip the
+    # summary on nearly every import. summarize_meeting() starts the runtime it
+    # needs, and post_process already keeps the transcript if it fails.
+    post_process(meeting_id)
     return meeting_id
 
 

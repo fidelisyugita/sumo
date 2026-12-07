@@ -165,7 +165,7 @@ def _daemon_is_up(base_url: str, timeout: float = 1.5) -> bool:
     import urllib.request
 
     try:
-        with urllib.request.urlopen(f"{base_url}/api/status", timeout=timeout):
+        with urllib.request.urlopen(f"{base_url}/api/ping", timeout=timeout):
             return True
     except (urllib.error.URLError, OSError):
         return False
@@ -220,9 +220,12 @@ def cmd_stop(args) -> None:
         _stop_npu()
         return
 
+    # /api/ping, not /api/status: the latter probes every LLM backend and can
+    # outlast any sane timeout, which would drop us to recording=False and
+    # shut down a live recording without the warning below.
     try:
-        with urllib.request.urlopen(f"{base_url}/api/status", timeout=5) as resp:
-            recording = json.loads(resp.read().decode()).get("recording", {}).get("recording")
+        with urllib.request.urlopen(f"{base_url}/api/ping", timeout=5) as resp:
+            recording = json.loads(resp.read().decode()).get("recording")
     except (urllib.error.URLError, OSError, ValueError):
         recording = False
 

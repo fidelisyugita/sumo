@@ -21,6 +21,8 @@ from .llm_backends import (  # noqa: F401  (re-exported for callers)
     LLMUnavailable,
     describe_all,
     get_backend,
+    invalidate_snapshot,
+    status_snapshot,
 )
 
 
@@ -76,6 +78,7 @@ def wake() -> Iterator[None]:
         try:
             if flm.ensure_up().get("started"):
                 get_backend(refresh=True)  # the cached pick predates this server
+                invalidate_snapshot()  # and so does what the status page shows
         except Exception:
             pass
         yield
@@ -178,29 +181,29 @@ Rules:
 
 def summarize(transcript: str, meta: dict | None = None) -> dict:
     """Return a structured summary of a transcript."""
-    wake()
-    header = ""
-    if meta:
-        bits = [f"{k}: {v}" for k, v in meta.items() if v]
-        if bits:
-            header = "Meeting metadata:\n" + "\n".join(bits) + "\n\n"
+    with wake():
+        header = ""
+        if meta:
+            bits = [f"{k}: {v}" for k, v in meta.items() if v]
+            if bits:
+                header = "Meeting metadata:\n" + "\n".join(bits) + "\n\n"
 
-    pieces = _split_for_context(transcript, limit=max_input_chars())
-    if len(pieces) > 1:
-        transcript = _condense(pieces)
+        pieces = _split_for_context(transcript, limit=max_input_chars())
+        if len(pieces) > 1:
+            transcript = _condense(pieces)
 
-    text = _complete(
-        system=SUMMARY_SYSTEM,
-        messages=[
-            {
-                "role": "user",
-                "content": f"{header}Transcript:\n\n{transcript}\n\nProduce the structured summary.",
-            }
-        ],
-        json_schema=SUMMARY_SCHEMA,
-        max_tokens=16000,
-    )
-    return _json_response(text)
+        text = _complete(
+            system=SUMMARY_SYSTEM,
+            messages=[
+                {
+                    "role": "user",
+                    "content": f"{header}Transcript:\n\n{transcript}\n\nProduce the structured summary.",
+                }
+            ],
+            json_schema=SUMMARY_SCHEMA,
+            max_tokens=16000,
+        )
+        return _json_response(text)
 
 
 def _split_for_context(text: str, limit: int | None = None) -> list[str]:
